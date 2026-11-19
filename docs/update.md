@@ -7,6 +7,85 @@
 - 同一问题存在多轮定位时按阶段连续记录，并明确后续方案是否取代前一方案；不再创建重复日期标题。
 - 每项记录应覆盖所有受影响工程、最终采用方案、构建环境、部署位置及验证结论，避免只在子工程保留零散说明。
 
+## 2026-11-19
+
+### 1. P550 RISC-V sysroot 挂载失败修复
+
+#### 根因与修改
+
+- 在 92 服务器的 SDK 202606 容器内复现 `./scripts/riscv_env_setup.sh /workspace P550 setup` 报错 `ext4 root partition not found in /dev/loop26`。宿主机重启后，P550 输出目录的 `.cross_proj_loop` 仍记录 `/dev/loop26`，该设备编号已被宿主机的 Snap 镜像复用。旧脚本只检查 loop 是否已分配，导致在错误的设备上查找根分区。
+- `scripts/chroot_mount.sh` 通过 `losetup --associated` 核对缓存编号是否仍关联当前 `.img`。缓存失效时重新分配 loop 并更新记录。清理由同一校验确认可卸载的 loop，并移除过期记录。同一输出目录的磁盘镜像挂载和卸载共用目录锁。写入记录失败时释放刚分配的 loop。
+
+#### 验证
+
+- 本地和 92 的 `/home/cdky/workspace/github/cross-proj` 均已应用修复。默认 `cross-proj-cdky` 容器中原命令成功，重复执行复用同一个 loop。实际根分区和 EFI 分区分别挂载为 ext4 和 vfat，`/opt/riscv/sysroot` 中可读取 RISC-V 的 `crt1.o`，原 `/dev/loop26` 仍关联宿主机 Snap 镜像。
+- 使用隔离挂载命名空间和临时镜像验证过期记录清理、并发挂载复用、正确卸载 SDK loop，以及 SDK 202507 的独立 root/boot ext4 挂载和清理。
+- 在 92 容器中以 `./scripts/build.sh --target riscv64 --jobs 8 --install` 完成 `media-agent`、`algorithm`（加 `--build-tests`）和 `pipeline_20260630` 的构建安装，三者均退出 0。主程序、推理共享库、推理测试程序和 `espl_launch` 均通过 RISC-V ELF 检查。产物位于各工程的 `build-riscv64/install`，构建日志位于 92 的 `/home/cdky/workspace/github/cross-proj/tmp/riscv-p550-setup-20261119.cRTOIo/`。
+
+## 2026-11-18
+
+### 1. RK3588 YOLOv8 Pose 接入 media_agent 事件判断
+
+#### 代码修改
+
+- `media_agent` 在格式化检测结果时记录原始结果索引。事件步骤通过该索引读取 RK3588 的 `landmarks` 或 EIC7700 的 `pose_keypoints`，将完整 COCO-17 的归一化坐标、逐点置信度及目标跟踪 ID 交给 `event_object_t`。检测框重叠、无效框被过滤时，关键点仍对应原始目标。事件继续使用 EventEdge 自身的时间基准，避免 RTSP 相对 PTS 从零起步或重新计时影响告警。
+- `edgeDeploy` 对同一姿态模型引擎的多任务绑定合并通过筛选的结果，每个目标只送入跟踪和事件模块一次。各绑定继续使用自己的类别和置信度筛选。
+- aarch64 工具链将 RK3588 sysroot 中的目标 `protoc` ELF 交给 `FindProtobuf.cmake` 校验，再由后者生成 QEMU 执行包装。
+
+#### 模型包与任务配置
+
+- 在 92 服务器使用 `edgeDeploy/tools/model_pkg.py single` 打包仓库自带的 `yolov8s_pose_rk3588_i8.json` 和同名 RKNN 模型。包保留示例配置的 640×640 输入、`person` 类别、0.5 置信度阈值和 0.4 IoU 阈值。两套 C++ 包解析器均通过读取校验，解包载荷与原始 RKNN 逐字节一致。
+- 本地和 92 上的模型包相对路径为 `outputs/rk3588-pose-20261118/models/yolov8s_pose_rk3588_i8.pkg`。SHA-256 为 `5657c92147186e8207dbde5b2e0b6716a3575b63686540a5e70c596a635f30f5`。
+- 平台任务的 `model_config_name` 使用该包的板端绝对路径，`model_scenario_code` 使用 `Event.yaml` 中的 `people-falling`、`abnormal-posture`、`fight-detection`、`help-gesture`、`posture-state`、`prolonged-lying` 或 `dangerous-zone-posture`。危险区域任务需要有效 ROI。91 的模拟服务内置映射指向 EIC7700 包路径，RK3588 模拟任务需指定对应模型包。
+
+#### 构建与验证
+
+- 在 92 服务器的 SDK `202606` 容器内使用隔离源码目录，执行 `./scripts/build.sh --target aarch64 --type Release --jobs 8 --install`。全量构建和事件时间修正后的增量构建均退出 0。最终安装目录为 `/home/cdky/workspace/github/cross-proj/outputs/rk3588-pose-20261118/install`，构建日志 `build.log` 和 `rebuild.log` 位于 `/home/cdky/workspace/github/cross-proj/tmp/rk3588-pose-20261118-verify.QvEWfG/`。
+- 主程序和 20 个共享库均为 AArch64 ELF，24 个相对符号链接均能在安装目录内解析。QEMU 核对主程序动态依赖并成功执行 `media_agent --version`，输出 `2.19.0`。安装的 `config/Event.yaml` 包含七个已启用的姿态事件。
+- 使用合成推理结果，验证两套平台头文件下的格式化、跟踪和事件输入。覆盖重叠目标、无效检测被过滤、五点人脸、COCO-17 顺序与置信度、跟踪 ID 和空帧。另以 QEMU 运行构建后的 `libedgeDeploy.so`，加载交付的加密模型包并模拟 NPU 输出。交换两个任务的 0.8 与 0.5 阈值顺序后，每帧仍只调用一次推理，两个满足阈值的检测各输出一次。
+- 在 Linux 容器中用实际 `libcdky_event`、`Event.yaml` 和交付的模型包验证 `help-gesture`。合成站立姿态和未达到持续时长的举手均无告警，持续举手约 1.1 秒后产生告警，后续帧通过去重。
+- 主程序 SHA-256 为 `255b1f5296b8f508b1b93d5679adb75fdbb0dd15796633f9e9d1703fdeef5ab2`。
+- 安装产物和模型包已保留在交叉编译服务器。67 板上的 NPU 推理、模拟平台任务下发及告警验证见同日第 2 项。
+
+### 2. RK3588 67 板人员摔倒端到端测试
+
+#### 测试环境
+
+- 在 `192.168.88.67` 核对 `/home/linaro/workspace/rk3588-pose-20261118/` 下的 `media_agent` 及 `yolov8s_pose_rk3588_i8.pkg`，哈希与交付产物一致。板端为 Ubuntu 20.04、glibc 2.31，直接运行基于 Ubuntu 22.04 构建的产物缺少所需的 GLIBC 和 GLIBCXX 符号。测试通过同一 SDK 的 glibc 2.35 动态加载器和运行库在隔离目录启动，`media_agent --version` 输出 `2.19.0`。
+- 按用户要求停止 `media-agent.service`。在同一板端目录的 `fall-test-20261118.Ps14c9/` 中，以独立 Unix socket 用模拟平台下发 `people-falling`，使用交付的 `Event.yaml` 和模型包，任务阈值 0.5。输入和回推使用 91 的独立测试流名。
+- 正样本取自 GMDCSA24 的 `Subject 1/Fall/07.mp4`，在原始动作前加入 3 秒站立预播。正样本 8.16 秒，站立对照使用同场景的站立首帧。两段流均为 1280×720、25 FPS、H.264 Constrained Baseline、无 B 帧。 [GMDCSA24 数据集](https://doi.org/10.5281/zenodo.13354453)
+
+#### 验证结果
+
+- 完整回推配置下，正样本 33 秒观测窗口内，模拟平台收到配置成功应答和 4 条 `people-falling` 告警。告警约每 8.16 秒出现一次，与正样本循环周期相符，目标为 `person`，置信度约 0.899。EventEdge 日志包含对应的 `behavior=fall`、`posture=lying` 判定。站立对照 20 秒观测窗口内收到配置成功应答和 0 条告警，持续有人员推理结果。
+- 两组完整测试的平台心跳均为 1 路成功、0 路失败。稳态拉流、解码和回推约 25 帧每秒，推理约 23 帧每秒。RKNPU 驱动为 `v0.9.8`，正样本运行期间采样 Core0 负载为 76%，测试退出后恢复至 0%。
+- 试验程序、模拟平台和输入推流均已退出。原 `media-agent.service` 处于 `inactive`，`MainPID=0`。本地日志保存在 `outputs/rk3588-pose-20261118/board-67-fall/`，其中 `positive-rtsp.platform.jsonl` 和 `standing.platform.jsonl` 分别保留正样本及站立对照的配置应答、心跳和告警记录。
+
+### 3. RK3588 IPC 协议 11200 交付构建
+
+- 真实平台消息标记为 `11200`，早先交付的 RK3588 二进制在 IPC 入口要求 `11400`。本次在独立构建目录复用已通过 67 板摔倒测试的源码，采用 92 常规源码中的 `version.proto`。消息字段布局采用 92 当前的 `media-agent.proto`，其内容与上次构建一致。
+- 在 92 的 SDK `202606` 容器执行 `./scripts/build.sh --target aarch64 --type Release --jobs 8 --install`，全量构建与安装成功。生成的 `version.pb.h` 中 `PROTO_VERSION_CURRENT = 11200`。安装产物通过 AArch64 ELF、依赖解析与 QEMU `--version` 检查。
+- 在 QEMU 中用独立 Unix socket 验证真实进程的 IPC。发送 `11200` 的空流配置成功，ACK 与随后心跳均使用 `11200`，另验证 `11400` 配置在任务分发前被拒绝。67 板的真实平台联调待验证。
+- 安装目录为 `/home/cdky/workspace/github/cross-proj/outputs/rk3588-pose-20261118-11200/install`。主程序 SHA-256 为 `d667e764a31367bedd3d42558277b134dba59572c6f3a895235079cb843ac7ad`。`build.log`、`elf-check.log` 和 `ipc-smoke.log` 位于 `/home/cdky/workspace/github/cross-proj/tmp/rk3588-pose-20261118-11200.Tx5je1/`。
+
+## 2026-09-21
+
+### 1. media_agent 及 algorithm 多模型路由与可选跟踪 V2 架构设计
+
+#### 问题与决策
+
+- 根据当前 `AlgoDetector -> EdgeInfer -> FmtInferPostStep -> TrackPostStep -> EventPostStep` 代码链路完成 V2 架构设计。确认 `EdgeInfer` 内部已产生带 `model_key/source_aliases` 的类型化 `ModelResult`，但旧 `object_result` 兼容转换与上层扁平化会丢失模型来源，导致多模型同名标签进入同一跟踪器并被广播给全部事件。
+- 新设计引入类型化 `ChannelGraph`、`ObservationStreamKey`、`TrackDomainKey` 和 `EventInstanceKey`。默认按“通道 + 图版本 + 模型观测流 + 跟踪配置”隔离跟踪域；只有显式配置 `LabelMap + Fusion` 才允许跨模型共跟踪。
+- 跟踪改为可选图节点，支持按模型/标签/事件配置 `disabled/selected_labels/all_detections`。车牌 OCR、人脸识别、分类等链路可不创建通用 tracker；如需防重，使用业务键去重或专用 association。
+- 事件改为强类型输入端口，只消费显式绑定的 raw/tracked/recognized/joined 结果；同模型同跟踪配置的多事件可共享 tracker，但事件状态按 `event_id` 隔离。
+
+#### 文档与验证边界
+
+- 新增 `docs/媒体代理及算法模块目标架构设计V2.md`，包含责任边界、强制约束、图节点、跟踪/事件域、兼容配置编译、C++ 接口草案、异常语义、可观测性、分阶段迁移、测试与验收标准。
+- 新增 `outputs/architecture/media_agent_algorithm_architecture_v2_20260921_rev2.pptx`，将 V2 设计重组为 16 页架构评审演示文件。总体架构、跟踪域隔离、事件输入、无跟踪级联、热更新和迁移路线均使用可编辑的 PowerPoint 图形和连接线，验收矩阵使用原生表格。
+- PPTX 已通过包完整性、16:9 布局、标题与文本适配、微软雅黑字体策略、原生表格和一次 Artifact Tool 回导校验，并逐页渲染检查。
+- 本次交付物只涉及架构文档、架构评审 PPTX 和统一更新日志，未修改 media_agent、algorithm、edgeDeploy 或平台协议代码，因此不执行交叉编译和板端测试。
+
 ## 2026-09-20
 
 ### 1. RK3588 官方 SDK aarch64 交叉编译环境

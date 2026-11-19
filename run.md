@@ -258,6 +258,16 @@ cd /workspace/proj/media-agent
 ./scripts/build.sh --target aarch64 --jobs 8 --install
 ```
 
+Algorithm 独立编译使用相同的 `RK3588_SDK_ROOT`。其 toolchain 会选择瑞芯微
+GCC 10.3.1、`rk3588-sdk/sysroot` 和
+`rk3588-sdk/algorithm-thirdparty/arm/ubuntu22.04`，不会在 CMake 配置阶段通过
+chroot/apt 自动修改 sysroot：
+
+```bash
+cd /workspace/proj/media-agent/third_party/algorithm
+./scripts/build.sh --target aarch64 --jobs 8 --install
+```
+
 也可从宿主机直接触发带日志的入口：
 
 ```bash

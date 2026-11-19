@@ -108,26 +108,41 @@ bind_resolv_conf() {
   bind_file /etc/resolv.conf "$target"
 }
 
+lock_output_dir() {
+  if [ -d "$OUTPUT_DIR" ]; then
+    exec {output_lock}<"$OUTPUT_DIR"
+    flock -x "$output_lock"
+  fi
+}
+
 mounted_loop() {
-  if [ -f "$LOOP_MARKER" ]; then
-    local loopdev
-    loopdev=$(cat "$LOOP_MARKER")
-    if [ -n "$loopdev" ] && losetup "$loopdev" >/dev/null 2>&1; then
-      echo "$loopdev"
-    fi
+  [[ -f "$LOOP_MARKER" && -f "$DISK_IMAGE" ]] || return 0
+  local loopdev associated_loops
+  loopdev=$(cat "$LOOP_MARKER") || return
+  [[ "$loopdev" =~ ^/dev/loop[0-9]+$ ]] || return 0
+
+  # After a reboot, the recorded device number may belong to another image.
+  associated_loops=$(sudo losetup --list --noheadings --output NAME \
+    --offset 0 --associated "$DISK_IMAGE") || return
+  if grep -Fxq -- "$loopdev" <<< "$associated_loops"; then
+    echo "$loopdev"
   fi
 }
 
 mount_disk_image() {
   [ -n "$DISK_IMAGE" ] || { echo "disk image not found under $OUTPUT_DIR" >&2; exit 1; }
   [ -f "$DISK_IMAGE" ] || { echo "disk image not found: $DISK_IMAGE" >&2; exit 1; }
+  mkdir -p "$OUTPUT_DIR"
+  lock_output_dir
   echo "disk image: $DISK_IMAGE"
   local loopdev root_part boot_part
-  loopdev=$(mounted_loop || true)
+  loopdev=$(mounted_loop)
   if [ -z "$loopdev" ]; then
     loopdev=$(sudo losetup --find --show -P "$DISK_IMAGE")
-    mkdir -p "$OUTPUT_DIR"
-    echo "$loopdev" > "$LOOP_MARKER"
+    if ! printf '%s\n' "$loopdev" > "$LOOP_MARKER"; then
+      sudo losetup -d "$loopdev" || true
+      return 1
+    fi
     sleep 1
   fi
   root_part=$(lsblk -nrpo NAME,FSTYPE "$loopdev" | awk '$2=="ext4"{print $1}' | tail -n 1)
@@ -166,6 +181,7 @@ mount_all() {
 }
 
 umount_all() {
+  lock_output_dir
   local resolv_mount
   resolv_mount=$(rootfs_resolv_target)
   local targets=("$PROJECT_MOUNT" "$ROOTFS_DIR/dev/pts" "$ROOTFS_DIR/tmp" "$resolv_mount" "$ROOTFS_DIR/run" "$ROOTFS_DIR/sys" "$ROOTFS_DIR/proc" "$ROOTFS_DIR/dev" "$ROOTFS_DIR/boot/efi" "$ROOTFS_DIR/boot" "$ROOTFS_DIR")
@@ -176,12 +192,12 @@ umount_all() {
     fi
   done
   local loopdev
-  loopdev=$(mounted_loop || true)
+  loopdev=$(mounted_loop)
   if [ -n "$loopdev" ]; then
-    sudo losetup -d "$loopdev" || true
-    rm -f "$LOOP_MARKER"
+    sudo losetup -d "$loopdev"
     echo "detached: $loopdev"
   fi
+  rm -f "$LOOP_MARKER"
 }
 
 status() {
