@@ -21,4 +21,4 @@ done
 
 "${tool_bin}/aarch64-none-linux-gnu-gcc" --version | head -1
 "${tool_bin}/aarch64-none-linux-gnu-gcc" -dumpmachine
-git -C "${toolchain}" rev-parse HEAD 2>/dev/null || true
+if [[ -e "${toolchain}/.git" ]]; then git -C "${toolchain}" rev-parse HEAD; fi

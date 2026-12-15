@@ -259,19 +259,18 @@ function make_kernel()
             linux_defconfig=eic7700_defconfig
         fi
     fi
-    blk_dev_initrd=`cat ${WORK_DIR}/${board_name}/linux-eswin${FEATURE}/arch/riscv/configs/$linux_defconfig | grep 'CONFIG_BLK_DEV_INITRD=y'`
-    if [ "$blk_dev_initrd" == "" ];then
-        echo CONFIG_BLK_DEV_INITRD=y >>${WORK_DIR}/${board_name}/linux-eswin${FEATURE}/arch/riscv/configs/$linux_defconfig
+    local config="$WORK_DIR/$board_name/linux-eswin$FEATURE/arch/riscv/configs/$linux_defconfig"
+    if ! grep -qx 'CONFIG_BLK_DEV_INITRD=y' "$config"; then
+        echo CONFIG_BLK_DEV_INITRD=y >> "$config"
     fi
-    kernel_ver1=`cat ${WORK_DIR}/${board_name}/linux-eswin${FEATURE}/arch/riscv/configs/$linux_defconfig | grep CONFIG_LOCALVERSION= |cut -d "=" -f 2|xargs`
-    if [ -z $kernel_ver1 ];then
-        kernel_ver1="-eic7x"
-    fi
+    # LOCALVERSION is optional. A grep miss must not break make_all under pipefail.
+    kernel_ver1=$(sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"$/\1/p' "$config")
+    kernel_ver1=${kernel_ver1:--eic7x}
     kernel_ver2=`echo $RELEASE_TAG | cut -d "-" -f 2| tr "A-Z" "a-z"`
     kernel_ver=${kernel_ver1}-${kernel_ver2}
     sed -i "/CONFIG_LOCALVERSION/d" ${WORK_DIR}/${board_name}/linux-eswin${FEATURE}/arch/riscv/configs/$linux_defconfig
     make $linux_defconfig
-    make -j$(nproc) bindeb-pkg LOCALVERSION="$kernel_ver"
+    make -j"${SDK_JOBS:-$(nproc)}" bindeb-pkg LOCALVERSION="$kernel_ver"
     make ARCH=riscv CROSS_COMPILE=${CROSS_COMPILE} scripts
     mkdir -p ${WORK_DIR}/${board_name}/output/
     rm -rf ${WORK_DIR}/${board_name}/output/linux*.deb

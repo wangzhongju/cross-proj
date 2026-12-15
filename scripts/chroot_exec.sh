@@ -16,9 +16,9 @@ if ! mountpoint -q "$ROOTFS_DIR"; then
 fi
 
 if [ $# -gt 0 ]; then
-    sudo chroot "$ROOTFS_DIR" /bin/bash -lc "$*"
+    sudo chroot "$ROOTFS_DIR" /usr/bin/env LC_ALL=C.UTF-8 /bin/bash -lc "$*"
 elif [ -t 0 ]; then
-    sudo chroot "$ROOTFS_DIR" /bin/bash
+    sudo chroot "$ROOTFS_DIR" /usr/bin/env LC_ALL=C.UTF-8 /bin/bash
 else
     echo "rootfs mounted: $ROOTFS_DIR"
     echo "enter with: $0 $MODEL"

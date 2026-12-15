@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+# The minimal chroot does not include the locales package.
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
 BOOT_SIZE=100M
 BOOT_IMG=""
 ROOT_SIZE=1000M
@@ -135,8 +137,10 @@ POLICY_RC_D
     fi
 
     # apt update
-    chroot "$CHROOT_TARGET" sh -c "apt update"
-    chroot "$CHROOT_TARGET" sh -c "sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && locale-gen en_US.UTF-8 && update-locale LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8" || true
+    chroot "$CHROOT_TARGET" apt-get update
+    if [[ -f "$CHROOT_TARGET/etc/locale.gen" ]]; then
+        chroot "$CHROOT_TARGET" sh -c "sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && locale-gen en_US.UTF-8 && update-locale LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8"
+    fi
 }
 
 make_bootable()
@@ -146,7 +150,7 @@ make_bootable()
     if [ "$deb_package" != "" ];then
         cp -v ../output/*.deb $CHROOT_TARGET/root/
         chroot "$CHROOT_TARGET" sh -c 'dpkg -i /root/*.deb'
-        chroot "$CHROOT_TARGET" sh -c 'apt install -f -y'
+        chroot "$CHROOT_TARGET" apt-get install -f -y
         echo "kernel debs installed from ../output/*.deb; skip hard-coded linux-image-6.6.18 install"
     fi
     #chroot "$CHROOT_TARGET" sh -c 'apt update && apt install -y linux-image-6.6.36-win2030 eic770x-firmware'

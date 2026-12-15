@@ -1,0 +1,78 @@
+diff --git a/cmake/aarch64-toolchain.cmake b/cmake/aarch64-toolchain.cmake
+index 3c5ea5e..10694d1 100644
+--- a/cmake/aarch64-toolchain.cmake
++++ b/cmake/aarch64-toolchain.cmake
+@@ -7,6 +7,12 @@
+ # for the distro toolchain; override it when using a vendor or board rootfs:
+ #   -DCMAKE_SYSROOT=/opt/aarch64/sysroot
+
++# Keep media-agent and standalone algorithm on the same RK3588 sysroot.
++if(DEFINED ENV{RK3588_SDK_ROOT} AND NOT "$ENV{RK3588_SDK_ROOT}" STREQUAL "")
++    include("${CMAKE_CURRENT_LIST_DIR}/../third_party/algorithm/cmake/aarch64-toolchain.cmake")
++    return()
++endif()
++
+ set(CMAKE_SYSTEM_NAME Linux)
+ set(CMAKE_SYSTEM_PROCESSOR aarch64)
+ set(CMAKE_LIBRARY_ARCHITECTURE aarch64-linux-gnu)
+diff --git a/package/debian/control b/package/debian/control
+index be6e4c3..9582016 100644
+--- a/package/debian/control
++++ b/package/debian/control
+@@ -6,7 +6,7 @@ Build-Depends:
+  debhelper (>= 12),
+  cmake,
+  g++ [amd64],
+- g++-aarch64-linux-gnu [arm64]
++ g++-aarch64-linux-gnu [arm64] <!custom-aarch64-toolchain>
+ Standards-Version: 4.6.2
+ Rules-Requires-Root: no
+ Homepage: https://example.com/media-agent
+diff --git a/scripts/build.sh b/scripts/build.sh
+index 54badd2..fa785a9 100755
+--- a/scripts/build.sh
++++ b/scripts/build.sh
+@@ -57,7 +57,7 @@ is_build_type() {
+ }
+
+ TARGET="native"
+-BUILD_TYPE="RelWithDebInfo"
++BUILD_TYPE="Release"
+ JOBS=""
+ SYSROOT=""
+ TOOLCHAIN_ROOT=""
+diff --git a/scripts/package_deb.sh b/scripts/package_deb.sh
+index 425c6e9..ad67060 100755
+--- a/scripts/package_deb.sh
++++ b/scripts/package_deb.sh
+@@ -114,6 +114,10 @@ case "${TARGET}" in
+         CMAKE_TOOLCHAIN_FILE="${PROJECT_ROOT}/cmake/aarch64-toolchain.cmake"
+         TARGET_CC="aarch64-linux-gnu-gcc"
+         TARGET_CXX="aarch64-linux-gnu-g++"
++        if [[ -n "${RK3588_SDK_ROOT:-}" ]]; then
++            SHLIBDEPS_LIBRARY_PATH="${RK3588_SDK_ROOT}/sysroot/usr/lib/aarch64-linux-gnu:${RK3588_SDK_ROOT}/sysroot/usr/lib"
++            BUILD_PROFILES+=("custom-aarch64-toolchain")
++        fi
+         ;;
+     riscv64)
+         DEBIAN_HOST_ARCH="riscv64"
+@@ -207,6 +211,19 @@ cleanup() {
+ trap cleanup EXIT
+
+ cp -a "${PKG_DEBIAN_DIR}" "${ROOT_DEBIAN_DIR}"
++if [[ "${TARGET}" == aarch64 && -n "${RK3588_SDK_ROOT:-}" ]]; then
++    # The sysroot has no dpkg database. Map only the system libraries
++    # left outside /opt/media_agent/lib on the Ubuntu 22.04 target.
++    cat > "${ROOT_DEBIAN_DIR}/shlibs.local" <<'SHLIBS'
++libc 6 libc6
++libm 6 libc6
++libdl 2 libc6
++libpthread 0 libc6
++ld-linux-aarch64 1 libc6
++libstdc++ 6 libstdc++6
++libgcc_s 1 libgcc-s1
++SHLIBS
++fi
+ sed -i -E "1s/^media-agent \\([^)]*\\)/media-agent (${PACKAGE_VERSION})/" "${ROOT_DEBIAN_DIR}/changelog"
+
+ if [[ -n "${TARGET_TOOLCHAIN_BIN_DIR}" ]]; then

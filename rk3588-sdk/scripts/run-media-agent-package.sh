@@ -9,9 +9,9 @@ jobs="${1:-8}"
 mkdir -p "${sdk_root}/artifacts"
 log="${sdk_root}/artifacts/media-agent-package-aarch64.log"
 cd "${workspace}/proj/media-agent"
-echo "Running: ./scripts/package_deb.sh --target aarch64 --jobs ${jobs} --install"
+echo "Running: ./scripts/package_deb.sh --target aarch64 --jobs ${jobs}"
 echo "Log: ${log}"
-if ./scripts/package_deb.sh --target aarch64 --jobs "${jobs}" --install >"${log}" 2>&1; then
+if ./scripts/package_deb.sh --target aarch64 --jobs "${jobs}" >"${log}" 2>&1; then
     tail -n 35 "${log}"
 else
     result=$?

@@ -259,6 +259,11 @@ function make_images()
     sed -i "s/kernel_ver/${kernel_ver}/g" ${WORK_DIR}/${board_name}/risc-v-gadget/image-definition-${board_name}.yaml
     sed -i "s/year/$(date +%Y)/g"         ${WORK_DIR}/${board_name}/risc-v-gadget/image-definition-${board_name}.yaml
     sed -i "s/date_str/${date_str}/g"     ${WORK_DIR}/${board_name}/risc-v-gadget/image-definition-${board_name}.yaml
+    # Set the Ubuntu Ports mirror in the generated copy only.
+    if [[ -n "${APT_UBUNTU_PORTS_MIRROR:-}" ]]; then
+        sed -i "s|^  mirror: .*|  mirror: \"${APT_UBUNTU_PORTS_MIRROR%/}/\"|" \
+            "${RISCV_PATH}/image-definition-${board_name}.yaml"
+    fi
     RELEASE=$(date +%Y%m%d-%H%M%S)
     sed -i s/RELEASE/${RELEASE}/g ${WORK_DIR}/${board_name}/risc-v-gadget/image-definition-${board_name}.yaml
     if [[ ${board_name} =~ "7702"  ]];then

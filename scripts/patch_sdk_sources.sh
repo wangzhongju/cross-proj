@@ -14,6 +14,11 @@ patch_uboot() {
 from pathlib import Path
 import sys
 uboot = Path(sys.argv[1])
+# Avoid GCC 13's RTL cprop ICE in this host-only image utility.
+tools = uboot / 'tools/Makefile'
+if tools.is_file() and 'HOSTCFLAGS_kwbimage.o += -O0' not in tools.read_text():
+    with tools.open('a') as out:
+        out.write('\nHOSTCFLAGS_kwbimage.o += -O0\n')
 bootloader = uboot / 'cmd/eswin/es_bootloader.c'
 if bootloader.exists():
     s = bootloader.read_text()
@@ -81,7 +86,9 @@ if loader.exists():
     s = s.replace('ret = (xtmld_ptr)((uint64_t)ret_hi | (uint64_t)ret);', 'ret = (xtmld_ptr)(ret_hi | (unsigned long)ret);')
     loader.write_text(s)
 relocate = kernel / 'drivers/soc/eswin/ai_driver/dsp/mloader/xt_mld_relocate.c'
-if relocate.exists():
+# Only kernels using reloc_addr_value take Elf32_Addr* here. 202507
+# still calls reloc_addr with xtmld_ptr*, so leave that implementation alone.
+if relocate.exists() and 'reloc_addr_value(lib_info, rela->r_addend, &raddr)' in relocate.read_text():
     s = relocate.read_text()
     s = s.replace('xtmld_ptr raddr;\n\t\tstatus = reloc_addr_value(lib_info, load_32(addr) + rela->r_addend,',
                   'Elf32_Addr raddr;\n\t\tstatus = reloc_addr_value(lib_info, load_32(addr) + rela->r_addend,')
@@ -258,8 +265,10 @@ s = s.replace('echo 1 | sudo update-alternatives --config python3',
               'sudo update-alternatives --set python3 /usr/bin/python3.12 >/dev/null 2>&1 || true')
 s = s.replace('make_all()\n{\n    make_bootchain\n    make_images\n}',
               'make_all()\n{\n    make_bootchain\n    make_kernel\n    make_images\n}')
-s = s.replace('    sudo mv ${WORK_DIR}/${board_name}/ubuntu_output/*.img ${WORK_DIR}/${board_name}/output/\n',
-              '    sudo mv ${WORK_DIR}/${board_name}/ubuntu_output/*.img ${WORK_DIR}/${board_name}/output/\n    sudo chown "$(id -u):$(id -g)" ${WORK_DIR}/${board_name}/output/*.img 2>/dev/null || true\n')
+move = '    sudo mv ${WORK_DIR}/${board_name}/ubuntu_output/*.img ${WORK_DIR}/${board_name}/output/\n'
+owner = '    sudo chown "$(id -u):$(id -g)" ${WORK_DIR}/${board_name}/output/*.img 2>/dev/null || true\n'
+if owner not in s:
+    s = s.replace(move, move + owner)
 path.write_text(s)
 PY
   echo "setenv patches applied: $setenv"

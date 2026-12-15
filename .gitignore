@@ -21,6 +21,9 @@ output
 outputs
 .cache
 packages
+!/packages/
+/packages/*
+!/packages/SHA256SUMS
 P550
 linux-eswin
 uboot-eswin
