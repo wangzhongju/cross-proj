@@ -7,6 +7,1154 @@
 - 同一问题存在多轮定位时按阶段连续记录，并明确后续方案是否取代前一方案；不再创建重复日期标题。
 - 每项记录应覆盖所有受影响工程、最终采用方案、构建环境、部署位置及验证结论，避免只在子工程保留零散说明。
 
+## 2026-12-10
+
+### 1. 复核模型 key 更新后的双路处理流程
+
+#### 当前任务和实例
+
+- 11:06 核对 127、79 的正式进程，两板仍映射 12 月 9 日发布的新版推理库。A 路在 127、79 上分别为 `spu5aw2`、`sp49qv8`，事件为区域入侵、人群聚集、安全帽、人员跌倒。B 路分别为 `sp4ip6q`、`sp4xs7f`，事件为烟火、安全帽、人员跌倒、区域入侵、人员离开，入侵与离开各有一个 ROI。两板均为双路 2560×1440 HEVC，`inference_frame_interval=0`。
+- 两板均使用 `model: + SHA256(JSON([model_type, model_name]))` 生成结果标识。板端 PKG 与 91 的发布包校验一致。入侵、聚集、离开的 `model_type` 均为 `yolov8_det`，在各自平台内三包具有相同模型名、权重摘要和执行签名。127 的 COCO 模型 key 前缀为 `model:15827988a469`，79 为 `model:c82fd1a87d3e`，对应的模型名分别为 `coco_detect_cls80_yolov8s_640_eic7700.model`、`coco_detect_cls80_yolov8s_512_rk3588_int8.rknn`。127 的离开已使用 640×640 的 `1_7` 包。79 同组模型的运行时输入也是 640×640。 [公共模型标识](../proj/media-agent/third_party/algorithm/common/inference/model_identity.h#L33)
+- 执行签名由平台、去除业务字段后的模型运行配置和实际资产摘要计算，排除 `event_name`、`event_type`、`target_labels` 等。事件模块继续按各自的事件配置判断，RK3588 按绑定保留 `class_names_output`。权重、输入布局或实际量化资产发生变化会更新执行签名。每路按执行签名归并，所以两板 A 路 4 个事件提交 3 份模型作业，B 路 5 个事件提交 4 份。两路共有 COCO、安全帽、姿态三个模型，各自处理各路视频帧。 [EIC7700 归并](../proj/media-agent/third_party/algorithm/eic7700Infer/src/edgeInfer.cpp#L90) · [RK3588 归并](../proj/media-agent/third_party/algorithm/rk3588Infer/src/edgeInfer.cpp#L89)
+- 127 每个执行签名的实例池上限为 3，满后按较少持有者和轮转选已有实例。79 每个执行签名与核编号的组合最多 1 个实例，首个唯一模型按 `hash(executor_key) % 3` 选起始核，后续按顺序轮转。三个共有模型在 127 分别取得两份实例，在 79 分别绑定到不同核。本次核对每板的七个工作线程均存活。检测器热更新期间新旧实例可能同时持有，旧绑定在引用释放后撤销。 [EIC7700 模型池](../proj/media-agent/third_party/algorithm/eic7700Infer/model/model_service.cpp#L14) · [RK3588 模型池](../proj/media-agent/third_party/algorithm/rk3588Infer/model/model_service.cpp#L13)
+
+| 模型与输入 | 127 A（TID） | 127 B（TID） | 79 A（NPU 核 / TID） | 79 B（NPU 核 / TID） |
+|---|---:|---:|---|---|
+| COCO 640×640 | 1749870 | 1749856 | Core0 / 1739449 | Core2 / 1739445 |
+| 安全帽 640×640 | 1749926 | 1749802 | Core1 / 1739450 | Core0 / 1739443 |
+| 跌倒姿态 640×640 | 1749927 | 1749803 | Core2 / 1739451 | Core1 / 1739444 |
+| 烟火 512×512 | — | 1749781 | — | Core2 / 1739442 |
+
+```mermaid
+%%{init: {"flowchart":{"nodeSpacing":24,"rankSpacing":30,"wrappingWidth":230}}}%%
+flowchart TD
+    cfg["平台下发 MSG_CONFIG"] --> inbox["IPC 按 stream_id 入队"]
+    inbox -.-> ack["ACK 确认接收"]
+    inbox --> change{"配置线程比较变更"}
+    change -->|"新增"| create["建立流上下文和检测器"]
+    change -->|"停用或需重建"| close["移出调度，停止流<br/>释放旧模型绑定"]
+    close -->|"需要重建"| create
+    change -->|"事件配置变化"| update["原流准备新检测器"]
+    create --> packs["逐事件读取 PKG<br/>保留事件绑定"]
+    update --> packs
+    packs --> id["计算模型 key 和执行签名"]
+    id --> local["同路按执行签名归并<br/>A 3 组，B 4 组"]
+    local --> eic["127 按执行签名取池<br/>每个签名最多 3 个实例"]
+    local --> rk["79 按执行签名和核取池<br/>每个签名每个核 1 个实例"]
+    eic --> ready["每板 7 个实际实例<br/>各路启用各自的检测器"]
+    rk --> ready
+```
+
+#### 媒体代理公共流程
+
+- 每路独立拉流、解码、跟踪、事件判断和推流。进程设 3 个共享推理线程，同一路只允许 1 帧在途，本次两路最多同时处理 2 帧。自适应选帧从每路最新候选帧轮询。新帧可替换尚未选中的旧候选帧，已被选中帧的 DMA 引用留到任务完成。 [轮询调度](../proj/media-agent/src/pipeline/InferScheduler.cpp#L149) · [帧槽及发布结果缓存](../proj/media-agent/src/pipeline/StreamBuffer.cpp#L36)
+- 类型化推理结果保留通过过滤的来源路径。媒体代理将本路有效目标和姿态点交给跟踪及事件处理。事件模块按平台绑定的事件配置读取标签、置信度、ROI 等规则，分别判断各事件。发布线程在出队后保留 10 个视频包，按 `frame_id` 注入已有的目标和 OSD，超出原包发布时序的结果丢弃。 [目标格式化](../proj/media-agent/src/detector/FmtInferPostStep.cpp#L55) · [事件请求](../proj/media-agent/src/detector/EventPostStep.cpp#L249) · [发布](../proj/media-agent/src/pipeline/Pipeline.cpp#L704)
+
+```mermaid
+%%{init: {"flowchart":{"nodeSpacing":24,"rankSpacing":30,"wrappingWidth":230}}}%%
+flowchart TD
+    src["各路拉 RTSP<br/>解复用音视频"] --> packets["缓存本路原始音视频包"]
+    src -->|"视频包"| decode["127 VDEC 或 79 MPP<br/>输出 NV12 DMA-BUF"]
+    decode --> latest["本路保留最新可推理帧"]
+    latest --> sched["3 个共享线程轮询<br/>每路最多 1 帧在途"]
+    sched --> enabled{"有有效事件？"}
+    enabled -->|"有"| infer["本路提交 3 或 4 个模型作业"]
+    enabled -->|"无"| skip["跳过推理，释放在途标记"]
+    infer --> format["同帧结果汇合并格式化"]
+    format --> track["本路 ByteTrack"]
+    track --> event["按事件规则及 ROI 判断"]
+    event -->|"告警"| alarm["抓拍、录像、IPC 上报"]
+    event --> cache["按 frame_id 缓存<br/>释放在途标记"]
+    packets --> pub["出队后保留 10 个视频包<br/>按 frame_id 注入 SEI<br/>目标框、ROI、耗时 OSD"]
+    cache --> pub
+    pub --> serve["RTMP 写媒体服务<br/>平台读回推 RTSP"]
+```
+
+#### EIC7700 帧内处理
+
+- 每个执行器各持有 1 个 worker、1 个模型加载实例、1 个 SDK context 和 1 个 SDK stream，等待队列容量为 1。按完整 VPS 输入签名，每个 A 帧生成一份 640×640 DMA，每个 B 帧生成一份 640×640 DMA 加一份烟火用的 512×512 DMA。同一份输入在 SDK 执行段持映射互斥锁，A 当前帧最多占 1 个名额，B 当前帧最多占 2 个名额。两路共同受 Device 0 的 3 个 SDK 在途名额限制。 [同帧前处理复用](../proj/media-agent/third_party/algorithm/eic7700Infer/src/edgeInfer.cpp#L202) · [DMA 映射锁](../proj/media-agent/third_party/algorithm/eic7700Infer/infer/src/common/model_inference.cpp#L123) · [SDK 提交与报告](../proj/media-agent/third_party/algorithm/eic7700Infer/infer/src/common/eic7700_infer.cpp#L433)
+- 11:10 读取 `/proc/esnpu/info` 共 120 次，`npu0` 执行中作业数为 0–1，等待队列为 0–2。11:05 的 12 个五秒统计中，两路合计推理为 22.6 FPS（中位数），收流、解码、推流中位数均约 50 FPS。
+
+```mermaid
+%%{init: {"flowchart":{"nodeSpacing":24,"rankSpacing":30,"wrappingWidth":230}}}%%
+flowchart TD
+    a["A 路当前帧"] --> a640["VPS 640×640<br/>一份 DMA 输入"]
+    b["B 路当前帧"] --> b640["VPS 640×640<br/>一份 DMA 输入"]
+    b --> b512["VPS 512×512<br/>一份 DMA 输入"]
+    a640 --> a3["3 个作业<br/>COCO 供入侵与聚集<br/>安全帽、跌倒"]
+    b640 --> b3["3 个作业<br/>COCO 供入侵与离开<br/>安全帽、跌倒"]
+    b512 --> b1["烟火作业"]
+    a3 --> worker["每实例 1 个 worker<br/>等待队列容量 1<br/>同一份 DMA 在 SDK 执行段互斥"]
+    b3 --> worker
+    b1 --> worker
+    worker --> gate["Device 0 最多 3 个请求在途<br/>设备 API 加锁，异步提交"]
+    gate --> npu["npu0 驱动队列<br/>硬件逐个执行"]
+    npu --> result["取报告，释放名额<br/>张量后处理及来源过滤"]
+    result --> join_a["A 收齐 3 个作业结果"]
+    result --> join_b["B 收齐 4 个作业结果"]
+```
+
+#### RK3588 帧内处理
+
+- 每个执行器各持有 1 个 worker 和 1 个 RKNN context，等待队列容量为 8。同帧先向各执行器提交，worker 分别做 RGA 前处理并调用同步 `rknn_run`，从绑定的核取回输出并解析。共享执行使用所需的最低候选阈值，返回前再按各绑定的类别白名单和阈值过滤。A 和 B 各收齐自己的结果。 [提交与汇合](../proj/media-agent/third_party/algorithm/rk3588Infer/src/edgeInfer.cpp#L149) · [来源过滤](../proj/media-agent/third_party/algorithm/rk3588Infer/platform/rk3588/rk3588_backend.cpp#L139)
+- 11:10 读取 `/sys/kernel/debug/rknpu/load` 共 120 次，Core0、Core1、Core2 负载中位数分别为 56%、64%、82%。11:05 的 12 个五秒统计中，两路合计推理为 19.0 FPS（中位数），收流、解码、推流中位数均约 50 FPS。
+
+```mermaid
+%%{init: {"flowchart":{"nodeSpacing":24,"rankSpacing":30,"wrappingWidth":230}}}%%
+flowchart TD
+    a["A 路当前帧<br/>3 个作业"] --> jobs["各作业进入各自的执行器<br/>各自做 RGA 前处理"]
+    b["B 路当前帧<br/>4 个作业"] --> jobs
+    jobs --> c0["Core0<br/>A COCO、B 安全帽"]
+    jobs --> c1["Core1<br/>A 安全帽、B 跌倒"]
+    jobs --> c2["Core2<br/>A 跌倒<br/>B 烟火、B COCO"]
+    c0 --> out["绑定核上执行 rknn_run<br/>取输出并按绑定过滤"]
+    c1 --> out
+    c2 --> out
+    out --> join_a["A 收齐 3 个作业结果"]
+    out --> join_b["B 收齐 4 个作业结果"]
+```
+
+### 2. RK3588 单事件实时推理定位与前处理解耦
+
+#### 双板复现
+
+- 采用 91 的 `vision-pipeline/server` 模拟下发。两板使用 `test5` 烟火、`test6` 区域入侵、`test7` 安全帽，输入分别为 1920×1080 H.264 30、25、30 FPS。逐路启用，置信度统一设为 `0.45`，`inference_frame_interval=0`，保留推流和告警判断，关闭模拟任务的抓图与录像。统计稳态五秒窗口的中位数。两板的发布包按业务选择对应平台的 INT8 模型，实际输入分别为 512×512、640×640、640×640。两平台模型的训练来源和输出张量布局存在差异，跨板数字对应各自发布包的完整处理链路。RK3588 新旧版使用同一份 PKG。
+
+| 任务 | 解码 FPS | EIC7700 推理 FPS | RK3588 原版 | RK3588 仅分核 | RK3588 分核＋前处理解耦 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 烟火 | 30 | 30.0 | 28.8 | — | 30.0 |
+| 烟火＋入侵 | 55 | 55.0 | 52.5 | — | 54.2 |
+| 烟火＋入侵＋安全帽 | 约 85 | 84.8 | 59.1 | 77.2 | 79.5 |
+
+- 历史正式任务中的独立窗口显示，79 对 30 FPS 烟火流约完成 24–25 FPS 推理，混合三路约 53/85 FPS。模拟复现采用独立进程和相同模型包，素材接入路径、抓图与录像设置与正式运行有差异。同模型三路补测中，RK3588 由单执行器约 31 FPS 提升到三个独立执行器约 84.6 FPS，再加入前处理解耦后达到 85.0 FPS。上表的 RK3588 数据均在 14:43 重启后取得，用实际加载路径和日志确认所用构建。
+
+#### 耗时与根因
+
+- RK3588 单路烟火的 `RGA / rknn_run / 张量后处理` 中位数分别为 2.88、31.05、0.57 ms，逐帧三段之和为 34.49 ms，P95 为 37.74 ms。`rknn_run` 包含 RKNN 运行时的 CPU 开销和等待时间，其中线程 CPU 时间中位数为 7.25 ms。30 FPS 的帧间隔为 33.3 ms。双核和三核联合 mask、SRAM 开关在该包上没有观察到稳定提升。 [RKNN API](https://github.com/airockchip/rknn-toolkit2/blob/v2.3.0/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h)
+- 混合三路基线将区域入侵与安全帽均绑定 Core0，烟火绑定 Core2。稳态 `Core0/Core1/Core2` 利用率中位数为 `80%/0%/61%`，入侵和安全帽的 `rknn_run` 中位数均约 67 ms。等价模型的跨流绑定也会指向同一个执行器，三个烟火任务因此在一个工作线程上串行。分核后两种 640×640 模型仍有约 40 ms 的单帧处理开销。媒体代理每路保留一个最新候选帧，推理忙时该帧可能被后续解码帧替换。 [帧槽](../proj/media-agent/src/pipeline/StreamBuffer.cpp#L36) · [RK3588 执行](../proj/media-agent/third_party/algorithm/rk3588Infer/infer/src/yolov8_det/yolov8DetEngine.cpp)
+- 127 对三种模型均选中了三个融合输出头的 DSP 后处理。EIC7700 将 NV12 DMA 交给 VPS 做缩放与补边，同帧相同输入签名可复用 VPS 结果，模型 worker 处理已准备的输入。SDK 采用有界异步提交，输出由 DSP 后处理。RK3588 已有 RGA 和 RKNN 原生输入输出 DMA，软件收益来自分开准备与执行，并降低共享执行器排队。 [EIC7700 前处理与提交](../proj/media-agent/third_party/algorithm/eic7700Infer/src/edgeInfer.cpp#L202) · [EIC7700 DSP 后处理](../proj/media-agent/third_party/algorithm/eic7700Infer/postProcess/yolov8_det/yolov8_postprocessor.cpp)
+
+#### 软件修改和验证状态
+
+- `algorithm` 的 RK3588 模型服务按核统计执行器持有数，优先选择持有数较少的核。相同执行签名在每核共用一个执行器。同帧模型去重和事件阈值仍由原绑定逻辑处理。79 的隔离版使用实际加载路径复核了混合三路的 `Core2/Core0/Core1` 分布，三个烟火任务也各取一个核。板端 API 检查覆盖同模型三核分配、满三个核后复用、阈值隔离、重建失败回退与最后一个持有者释放。 [分核策略](../proj/media-agent/third_party/algorithm/rk3588Infer/model/model_service.cpp)
+- `media_agent` 的 MPP 解码回调在单执行器 YOLOv8 检测场景提交 RGA 前处理。两个预处理 DMA 槽随帧和模型执行器持有，模型 worker 绑定已准备的输入并执行同步 `rknn_run`。跟踪与事件处理沿用原来的单路顺序。槽满、DMA 不支持或模型更新后签名不匹配时，当前帧走同步前处理。OSD 的推理计时加回已完成的 RGA 阶段。 [解码交接](../proj/media-agent/src/pipeline/Pipeline.cpp) · [DMA 缓冲和模型执行](../proj/media-agent/third_party/algorithm/rk3588Infer/infer/src/yolov8_det/yolov8DetEngine.cpp)
+- 使用正式烟火包内同一份 512×512 INT8 RKNN 和四个 1080p NV12 输入帧，分别循环 120 帧。隔离探针的串行平均帧间隔为 32.48 ms，RGA 双缓冲与同步 RKNN 重叠后为 29.45 ms（30.79→33.95 FPS）。实时流三路混合任务的五秒窗口为 78.2–80.6 FPS。诊断进程绑到 79 的 Cortex-A76 后，混合三路中位数为 81.0 FPS。79 的双缓冲检查覆盖两个槽的占用上限、释放复用、错误帧关联回退、60 次 RGA 与同步 RKNN 重叠和正常关闭。全部实时对照结束后，板端回到一个平台进程，三核负载归零。
+- 92 的 SDK 202606 容器已分别完成 aarch64 与 riscv64 的 `media_agent`、`algorithm` 构建安装。79 的试验使用独立 socket、独立应用目录和原 PKG。127 的 SDK 在直接迁移可执行文件启动路径时可复现 DSP 描述生成错误，原二进制和新编译二进制均可触发。使用私有挂载命名空间按原绝对路径启动新编译产物后，单路为 30.0 FPS，混合三路为 85.0 FPS，DSP 错误计数为零。测试退出后复核了 127 的正式进程和文件 SHA-256。构建产物、检查工具、`rk3588-evidence.tar.gz` 和 `eic-evidence.tar.gz` 在 92 的 `outputs/rk3588-realtime-20261210-01a25e8f/`。
+- 14:29:52，隔离进程的 RKNN 非阻塞提交触发 RKNPU 复位，内核在任务清理栈中记录 Oops。14:43 板卡重启。后续先做单模型双缓冲检查，再逐路增加，并逐轮核对内核日志。同步版复测期间无新增 RKNPU 超时、复位或 Oops。
+
+#### 正式交叉编译安装
+
+- 将 `media_agent` 和 `algorithm` 的 26 个源文件同步到 92 的 `/home/cdky/workspace/github/cross-proj`，逐文件 SHA-256 与本地及此前板端验证源码一致。使用 `cross-proj-cdky` 容器的 SDK 202606 完成两个工程的 aarch64 和 riscv64 编译安装。`media_agent` 沿用 `RelWithDebInfo`，`algorithm` 沿用 `Release` 并构建板端测试程序。
+- 产物位于两个工程各自的 `build-aarch64/install/`、`build-riscv64/install/`。核验了主程序、推理库和测试程序共 10 个 ELF 文件的架构及 SHA-256。编译日志和 `installed.sha256` 保存在 `outputs/rk3588-realtime-20261210-01a25e8f/formal-sync-20261210/`。
+
+### 3. 实测双板平台三任务推理差距
+
+- 15:23 起独立读取两板 56 秒的应用统计和设备计数，随后采集推流中的耗时 SEI 及 H.264 VCL 指纹。三个事件的原始视频分别对应 91 的 `test5`、`test6`、`test7`，两板收到的 H.264 视频载荷一致。运行库的 SHA-256 和主程序的 `.text`、`.rodata` 等 ELF 段与 92 对应安装产物一致。两板收流、解码、推流中位数均为 85.0 FPS，推理中位数分别为 RK3588 **66.8 FPS**（66.2–69.2）和 EIC7700 **84.1 FPS**（83.6–84.6）。推流 SEI 会沿用上一次推理耗时，以下耗时分位数按推流帧统计，吞吐采用应用计数或驱动提交次数。 [推流 SEI](../proj/media-agent/src/pipeline/Pipeline.cpp#L739)
+
+| 事件 | 输入 FPS / 帧预算 | RK3588 推理 P50 / P95 | EIC7700 推理 P50 / P95 | RK3588 逐路推理估计 |
+| --- | ---: | ---: | ---: | ---: |
+| 烟火 | 30 / 33.3 ms | 34 / 38 ms | 20 / 34 ms | 26.1 FPS |
+| 区域入侵 | 25 / 40.0 ms | 48 / 52 ms | 26 / 37 ms | 18.5 FPS |
+| 安全帽 | 30 / 33.3 ms | 44 / 48 ms | 26 / 36 ms | 22.3 FPS |
+
+- 79 的安全帽、入侵、烟火分别绑定 Core0、Core1、Core2。NPU 保持 950 MHz，三核利用率中位数分别为 67.0%、57.5%、54.0%。15:30 对三个模型线程采集 22.09 秒静态 ioctl tracepoint。烟火、区域入侵、安全帽每帧分别有 55、56、55 次同步 NPU 提交。首个提交到末次返回的 `P50 / P95` 分别为 `29.27 / 34.78`、`39.90 / 45.67`、`38.66 / 44.05` ms，区间包含驱动执行、等待及提交间隙。提交次数换算的总吞吐为 66.80 FPS，与应用计数相符。两路 640×640 在进入 CPU 后处理前已用完或超过各自的帧预算；每路一个在途推理和一个最新候选帧的调度会在过载时跳过已解码帧。 [RKNN 同步执行](../proj/media-agent/third_party/algorithm/rk3588Infer/infer/src/yolov8_det/yolov8DetEngine.cpp#L510) · [帧调度](../proj/media-agent/src/pipeline/InferScheduler.cpp#L149) · [驱动提交](https://github.com/rockchip-linux/kernel/blob/develop-5.10/drivers/rknpu/rknpu_job.c)
+- 静态事件中模型线程发出同步 RGA blit 的帧占比分别约为烟火 15%、入侵 35%、安全帽 34%，每次系统调用中位数约 1.7–1.9 ms。当前解码回调先尝试取得空闲预处理槽，再替换最新候选帧。运行帧和待选帧可能同时持有两个槽，导致新帧回退到模型线程执行 RGA。各回退分支的占比还需独立计数。入侵的 COCO 80 类后处理在 RK3588 的 CPU 上执行分数筛选、DFL 和 NMS。解码耗时 P50 为 79 的 3 ms、127 的 2 ms，事件处理 P95 均约 1 ms。 [RGA 槽与回退](../proj/media-agent/third_party/algorithm/rk3588Infer/infer/src/yolov8_det/yolov8DetEngine.cpp#L65) · [RK3588 后处理](../proj/media-agent/third_party/algorithm/rk3588Infer/postProcess/yolov8_det/postprocess.cc#L357)
+- 127 三路通过 VPS 准备 DMA 输入，NPU SDK 有界异步提交，融合的三路输出头由 DSP 执行 `DetectionOut`。同一采样窗的驱动以约 84.0 次/秒完成 NPU 作业，忙时占比约 89.5%，每次约 10.7 ms 忙时。两平台的 NPU 模型均为 INT8，输入分别为 512×512、640×640、640×640。烟火和安全帽的发布权重不同。三种检测器的包内置信度依次为 0.55、0.25、0.55，127 下发的烟火 `0.45` 用于 DSP 后的结果筛选。吞吐数据对应各平台的在用模型与运行链路。 [EIC7700 提交](../proj/media-agent/third_party/algorithm/eic7700Infer/infer/src/common/eic7700_infer.cpp#L485) · [DSP 后处理](../proj/media-agent/third_party/algorithm/eic7700Infer/postProcess/yolov8_det/yolov8_postprocessor.cpp#L836) · [EIC7700 结果筛选](../proj/media-agent/third_party/algorithm/eic7700Infer/src/edgeInfer.cpp#L258)
+- 本轮保留正式进程与任务，核查结束时两板三个任务均在运行，79 内核日志无新增 RKNPU 复位、超时或 Oops。原始数据和校验清单在 92 的 `outputs/rk3588-realtime-20261210-01a25e8f/platform-live-20261210/`。
+
+### 4. 优化 RK3588 RGA 前处理与量化后处理
+
+#### 分阶段定位与方案筛选
+
+- 固定 79 上的 RKNN Runtime 2.3.0、RKNPU 0.9.8、三个 INT8 发布包、512×512/640×640/640×640 模型输入、30/25/30 FPS 视频和包内置信度。结合前次驱动提交采样，将性能评估拆到 RGA 前处理、同步 RKNN、DFL/NMS 和媒体流水线。保留原生 INT8 输出和 DMA 绑定，先对准固定输入下的裸模型时间，再对照模型输出、候选框和实时流统计。 [RKNN C API](https://github.com/airockchip/rknn-toolkit2/blob/v2.3.2/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h) · [Rockchip YOLOv8 模型示例](https://github.com/airockchip/rknn_model_zoo/tree/main/examples/yolov8)
+- 每个原模型在单核隔离条件下分别执行 18 次同步推理。Runtime 2.3.0→2.3.2 的烟火、入侵、安全帽 P50 分别为 33.84→33.70、45.13→45.38、43.56→43.36 ms，固定输入的有效 INT8 输出摘要逐个一致。版本差对这一组模型的收益未达可辨别的量级，正式交付保留已验证的 2.3.0。对照原生 INT8 直通时，固定帧输出也一致，计入 CPU 转换后吞吐收益未能稳定复现，继续沿用现有 RGB 绑定方式。
+- 安全帽单帧 `RKNN_QUERY_PERF_DETAIL` 报告的算子累计耗时为 43.30 ms，其中融合卷积与 SiLU 为 32.29 ms，占 74.6%，Concat 和 Split 合计约 6.59 ms。算子级采集本身影响耗时，吞吐对比使用普通同步模式。单模型安全帽约 43.6 ms 的普通 `rknn_run` 中位数已超过 33.3 ms 的预算。后续缩小主差距需要对照同权重、同尺寸 INT8 编译图，重点测卷积与内存流量，结合原场景精度与驱动提交数验收。 [RKNN 逐层性能说明](https://github.com/airockchip/rknn-toolkit2/blob/v2.3.2/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h)
+
+#### 代码修改与像素等价验证
+
+- YOLOv8 检测前处理为正在执行、待选和解码新帧各预留一个 DMA 槽。复用每个槽的 RGA 目标导入句柄，在释放 RKNN DMA 内存前归还句柄。对全宽的 packed RGB 缩放区域，仅写上、下补边，RGA 覆盖有效区域。其他路径沿用完整补边和原同步回退。 [DMA 槽](../proj/media-agent/third_party/algorithm/rk3588Infer/infer/include/yolov8_det/prepared_input.h#L25) · [RGA 调用](../proj/media-agent/third_party/algorithm/rk3588Infer/preProcess/image_utils.c#L738) · [Rockchip RGA 开发指南](https://github.com/airockchip/librga/blob/main/docs/Rockchip_Developer_Guide_RGA_EN.md)
+- NC1HWC2 量化输出的三个尺度各自缓存 256 个 DFL 指数值，沿用原量化参数、阈值、求和顺序和 NMS。79 上对 6/9 路输出、张量带 stride、不同候选密度共 1920 次检查，候选框、类别和置信度逐项一致。每头提交 90 个合成候选时，三个计划内输入的 CPU 后处理 P50 约下降 24%–29%。空场景的收益接近零。 [原生输出 DFL](../proj/media-agent/third_party/algorithm/rk3588Infer/postProcess/yolov8_det/postprocess.cc#L446)
+- 在各自固定的两个 RGA3 核上，以原 1080p NV12 样本对照 512×512 和 640×640，共 192 次的有效 RGB 与补边逐字节一致。Core0 的 P50 分别从 3.90 降至 2.97 ms、从 4.25 降至 3.17 ms。自动调度时观察到的像素差可在旧代码的 RGA3 对 RGA2 对照中复现，固定核验证用于控制硬件舍入变量。正式代码沿用设备原来的 RGA 调度。
+
+#### 三路对照与交叉编译
+
+- 在 79 使用相同主程序、发布包和三路原始 RTSP 素材，保持事件及抓图录像开启，交替选择两版推理库并验证进程映射。以三路正常、收流/解码/推流均约 85 FPS 的 5 秒窗统计，旧版中位数 **77.6 FPS**（77.2–77.8，5 窗），新版 **78.0 FPS**（77.4–79.2，6 窗）。整链路提升约 0.5%，测量范围重叠。该结果对应模拟下发，三路尚未达到 85 FPS 推理。
+- 本轮在 92 的 `cross-proj-cdky` 容器使用 SDK 202606，完成 aarch64 的 `algorithm`（Release、构建测试程序）和 `media_agent`（RelWithDebInfo）编译安装。源码归档、构建日志、安装产物校验清单和板端采样保存在 `outputs/rk3588-software-opt-20261210/`。79 已恢复原正式进程与三个任务，测试期间内核无新增 RKNPU 超时、复位或 Oops。
+
+### 5. RK3588 安全帽与区域入侵 640 模型编译对照
+
+#### 原图、校准和候选
+
+- 使用 79 的安全帽 `hardhat_detection_rk3588_1_6` 和区域入侵 `area_intrusion_rk3588_1_5` 作为基线。区域入侵包内模型名含 `512`，模型和板端张量均为 640×640。安全帽使用与发布包对应的 ONNX（SHA-256 前缀 `ddedbda4`）、原 200 张校准图和 Toolkit2 2.3.2。入侵的历史归档 RKNN 与发布包逐字节一致。以输出名称和顺序一致的 Rockchip Model Zoo YOLOv8s 640 九输出图、官方 20 张 COCO 校准素材和 Toolkit2 2.3.0 重编译，对齐 63 个原 COCO 卷积。两模型锁定原权重、640×640、W8A8、逐通道量化、原包内阈值和 NMS 参数。 [Rockchip YOLOv8 转换](https://github.com/airockchip/rknn_model_zoo/blob/main/examples/yolov8/python/convert.py) · [COCO 校准素材清单](https://github.com/airockchip/rknn_model_zoo/blob/main/datasets/COCO/coco_subset_20.txt)
+- 实验改图在每个 C2f 的 Concat 开头用完整输入替换顺序相邻的 Split 输出，剩余单路消费者用固定通道 Slice。两图分别合并 8 处，保留原初始化张量。各四张固定帧的浮点输出分别有 24 和 36 个张量逐值一致。板端逐层报告仍显示每模型 13 个 Concat 和 8 个 Split，静态追踪仍为安全帽 55、入侵 56 次驱动提交每帧。每帧读写统计均仅增加约 0.06 KB。INT8 对照中，改图的安全帽 54 帧有 10 帧业务检测完全一致，入侵 120 帧有 54 帧完全一致，两组各少 1 个真阳性。改图保留为实验，正式转换继续使用原图。 [试验变换](../proj/media-agent/third_party/vision-pipeline/platforms/rk3588/quantize/optimize_yolov8_graph.py) · [ONNX Split](https://onnx.ai/onnx/operators/onnx__Split.html)
+- 单独验证权重压缩和单核编译。安全帽单核版缩小约 237 KB，54 张留出样本的有效 INT8 输出和业务检测逐项一致。入侵压缩版的包大小与原包近似，120 张样本的 235 个人员及车辆检测框全部匹配，框坐标一致，置信度平均绝对差约 `6.6e-8`，TP/FP/FN 保持 186/49/82。入侵重编译版在 96/120 张样本的有效 INT8 张量与发布版一致，24 张存在输出摘要差异。六个分数相关头的量化 scale 最多相差约 `3.0e-9`，压缩版和单核版均与重编译版一致。 [RKNN SDK 变更记录](https://github.com/airockchip/rknn-toolkit2/blob/master/CHANGELOG.md)
+
+#### 79 单模型及混合三路对照
+
+- 在 79 用 Runtime 2.3.0、RKNPU 0.9.8 和同步 `rknn_run`，短时独占 NPU。性能计时固定 CPU6，安全帽固定 NPU Core0，入侵固定 Core1，按原版、候选、候选、原版交错，各条件 52 次有效采样。逐层性能在独立的性能采集模式测量，提交数使用每线程静态 ioctl 事件计数。 [RKNN C API](https://github.com/airockchip/rknn-toolkit2/blob/v2.3.2/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h)
+
+| 79 模型与候选 | 普通 `rknn_run` P50 / P95（ms） | 卷积组（ms） | Concat（ms） | Split（ms） | 每帧 NPU 提交 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 安全帽，原版 → 单核编译 | 40.36 / 42.14 → 39.87 / 41.56 | 32.18 → 31.38 | 3.94 → 3.77 | 1.97 → 1.98 | 55 → 55 |
+| 区域入侵，原版 → 权重压缩 | 41.73 / 43.72 → 40.55 / 43.54 | 34.92 → 33.57 | 4.32 → 4.01 | 1.94 → 2.11 | 56 → 56 |
+
+- 隔离模拟下发沿用 91 的 `test5`、`test6`、`test7`，输入分别 30、25、30 FPS。两个 640 候选只替换包内 RKNN 文件，运行 `model.json` 逐字节一致，烟火包与主程序一致，三模型在两组测试中的分核一致。以三路成功且收流、解码、推流均在 84–86 FPS 的五秒窗统计，原版 9 窗 **77.6 FPS**（76.2–79.0），候选 4 窗 **77.8 FPS**（77.2–77.8）。三路收益处于采样波动范围内。
+- 79 已恢复原正式进程及三个任务，测试期间无新增 RKNPU 超时、复位、IOMMU 故障或 Oops。候选包与全部逐层、提交计数、检测和混合三路原始记录归档至 92 的 `outputs/rk3588-compile-graph-20261210/`，正式包保持现网版本。
+
+### 6. 复核 RK3588 Model Zoo YOLOv8s 单核基准
+
+#### 计时口径与差异定位
+
+- Model Zoo v2.5.0 的 640×640 INT8 YOLOv8s 单核为 38.6 FPS，折算 `rknn_run` 平均 **25.91 ms**。v2.3.0 和 v2.3.2 的表格为 38.0 FPS。官方 RK3588 定频脚本关闭 CPU 的深度空闲状态，将 A76、NPU、DDR 目标分别设为 2.256 GHz、1 GHz、2.112 GHz。79 的固件最高档为 A76 2.016 GHz、A55 1.704 GHz、NPU 950 MHz，`scmi_clk_ddr` 读数为 2.112 GHz。 [官方基准](https://github.com/airockchip/rknn_model_zoo/blob/v2.5.0/README.md#model-performance-benchmarkfps) · [官方计时口径](https://github.com/airockchip/rknn_model_zoo/blob/main/FAQ.md#15-model-inference-performance-does-not-meet-reference-performance) · [定频脚本](https://github.com/airockchip/rknn_model_zoo/blob/main/scaling_frequency.sh)
+- 在 79 用 RKNPU 0.9.8、Runtime 2.3.0、单 NPU 核和 CPU6，以同一份预处理后的 640×640 RGB 帧测试 91 存档的 Model Zoo 原图重编译产物和两个正式模型。每条件预热 6 次并测量 18 次，按 `rknn_run` 平均耗时计算 FPS。参考模型采用官方基准的 `rknn_inputs_set` 一次后连续执行口径。默认功耗策略下，正式入侵模型的普通输入 API 两轮平均为 40.69/39.94 ms，DMA 绑定连续执行为 38.19 ms。参考模型改用 2.3.2 Runtime 的短测平均为 42.61 ms。
+- 79 的三个 NPU IRQ 实际均由 CPU0 处理。CPU0 和 CPU6 的 `cpu-sleep` 标称退出延迟为 220 µs。每帧入侵和安全帽分别有 56 和 55 次同步提交与对应中断。对照使用测试进程持有的 `/dev/cpu_dma_latency` 请求 1 µs 空闲退出上限，限制深度休眠。以 24 次运行的取样区间计，参考模型的 CPU0/CPU6 深度休眠进入次数由 1181/970 或 1350/1159 降至 21/6，三种模型的 NPU 中断次数每帧保持 56/56/55。 [Linux CPU 空闲管理](https://docs.kernel.org/admin-guide/pm/cpuidle.html#power-management-quality-of-service-for-cpus) · [RKNPU 同步等待](https://github.com/rockchip-linux/kernel/blob/develop-5.10/drivers/rknpu/rknpu_job.c#L166)
+
+#### 79 单核结果
+
+| 模型与 I/O | 默认策略平均耗时 | 限制 CPU 深度休眠 | CPU 最高档 | 同时限制休眠并使用 CPU 最高档 |
+| --- | ---: | ---: | ---: | ---: |
+| Model Zoo 原图，普通 API | 41.47 ms / 24.12 FPS | 30.85 ms / 32.42 FPS | 32.49 ms / 30.78 FPS | 28.08 ms / 35.61 FPS |
+| 区域入侵正式模型，DMA 绑定 | 42.00 ms / 23.81 FPS | 30.39 ms / 32.91 FPS | — | 28.01 ms / 35.69 FPS |
+| 安全帽正式模型，DMA 绑定 | 41.62 ms / 24.02 FPS | 29.16 ms / 34.30 FPS | — | 26.98 ms / 37.06 FPS |
+
+- 同时约束空闲唤醒并使用 CPU 固件最高档，参考模型减少 13.39 ms，覆盖默认策略对官方基准耗时差的约 86%。NPU 950 MHz 条件下仍差 2.17 ms。79 的 CPU 和 NPU 最高档低于官方脚本目标，本次重编译使用 SDK 2.3.0。剩余差距尚未做逐项分离。现有卷积与 Concat/Split 报告对应原功耗策略下的路径，软件触发和完成等待需结合本节对照解读。
+- 共完成 23 组单核测量。诊断结束后 CPU 调速恢复为 `interactive`，79 三个正式任务均继续运行，稳定窗口解码约 85 FPS、推理约 67–69 FPS。内核日志无新增 RKNPU 超时、复位、IOMMU 故障或 Oops。原始数据、采样程序与编译产物归档在 92 的 `outputs/rk3588-model-zoo-benchmark-20261210/`。
+
+#### SoC 分档与定频复测
+
+- 79 的 CPU 三个集群和 NPU 启动日志均为 `bin=2`。活动设备树中，官方脚本目标 NPU 1 GHz、A76 2.256 GHz、A55 1.8 GHz 的 OPP 首级掩码均为 `0xf9`，与分档位 `0x04` 无交集。Linux 的有效 OPP 表确认这三档均被过滤，定频接口可用上限为 NPU 950 MHz、A76 2.016 GHz、A55 1.704 GHz。 [Rockchip OPP 分档实现](https://github.com/rockchip-linux/kernel/blob/develop-5.10/drivers/soc/rockchip/rockchip_opp_select.c#L1447) · [官方定频脚本](https://github.com/airockchip/rknn_model_zoo/blob/main/scaling_frequency.sh#L179)
+- 复用同一 Model Zoo RKNN 模型及固定的 640×640 输入，CPU6 和 NPU Core1 单核执行，测量期间限制 CPU 深度休眠。8 组共 144 次有效推理，NPU 工作期间 devfreq 与 SCMI 两路回读一致，DDR 读数 2.112 GHz，每次推理仍有 56 次 NPU 完成中断。保持 CPU 最高有效档时，NPU 700/800/950 MHz 的平均耗时分别为 **33.05/30.53/28.04 ms**。NPU 固定 950 MHz 时，CPU6 降至 1.608 GHz 增加约 0.10 ms，CPU0 降至 1.416 GHz 增加约 0.06 ms。
+- 依据三档 NPU 实测对频率倒数拟合，外推 NPU 1 GHz、CPU 频率保持测试值时约为 **27.34 ms / 36.57 FPS**。该档位是估算值。测试后 CPU 调速恢复为 `interactive`，NPU 调速恢复为 `rknpu_ondemand`，所有最高频率限制回读与测试前一致，三路正式任务已恢复。内核日志无新增 RKNPU 超时、复位、IOMMU 故障或 Oops。原始记录归档至 92 的 `outputs/rk3588-frequency-20261210/`。
+
+## 2026-12-09
+
+### 1. 发布 EIC7700 原始 COCO 640×640 事件包
+
+#### vision-pipeline
+
+- 以包内 `.model` 摘要核对原始 COCO 模型的使用范围。区域入侵、区域徘徊、人群聚集、人员离开、人员奔跑、车辆违停和车辆逆行的 `1_4` 包共用同一份 512×512 模型，七个整包的 SHA-256 也一致。原包公开 `person(0)`、`car(2)`、`bus(5)`、`truck(7)`。
+- 在 91 使用已有的 Ultralytics 官方 YOLOv8s COCO 权重缓存，核对其 SHA-256 为 `1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a`。权重与 640 导出配置归档到 `weights/train/coco/640/`。ONNX 显式导出为 `1×3×640×640`，三个原始检测头为 `1×144×80×80`、`1×144×40×40` 和 `1×144×20×20`。 [官方权重发布](https://github.com/ultralytics/assets/releases/expanded_assets/v8.3.0)
+- 在 91 按转换文档使用 200 张 COCO train 图像校准、20 张图像做逐层误差分析。EsQuant 采用逐通道 `mse_eic` INT8，三个输出头保留 INT16，EsAAC 编译后校验输出顺序和量化表。新模型归档到 `weights/eic7700/coco/640/1_7/`，`.model` SHA-256 为 `b9f62324bf46478efabc01ae6b07556569660d4726917206ac95c2f2f5d1970a`。 [转换与发布流程](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md#6-eic7700-与-rk3588-转换)
+- 正式发布目录为 91 的 `/home/cdky/workspace/gitlab/vision-pipeline/weights/eic7700_platform/<事件>/`。七个 `1_7` 包沿用原四类及类别 ID，并以各自的事件定义生成发布清单。发布前后复核了 468 个既有文件的 SHA-256，覆盖旧 COCO 权重、编译产物和平台包。
+- 模型目录提供全 80 类评估包 `coco_detect_eic7700_640_1_7.pkg` 和四类共享包 `coco_shared_eic7700_640_1_7.pkg`。同一路的多个事件使用同一个共享包路径时，EIC7700 可按整包摘要复用一次模型执行。
+
+#### 板端验证
+
+- 在 127 的 `/home/ubuntu/workspace/test/coco640-eic7700-20261209-d16e06` 使用 SDK 202606 推理工具测试。七个正式事件包与共享包逐包通过四张固定图像测试，检测结果完全一致。将七个绑定指向同一个共享包时，类型化 API 返回一次模型结果。板端七个版本包的 SHA-256 与正式发布清单一致。
+- 在同一 200 张 COCO val 图像上，640×640 官方 PT 的 mAP50:95 为 46.71%，127 的量化模型为 46.32%，下降 0.39 个百分点。mAP50 为 63.73% 和 63.65%。发布清单和精度报告保存在 91 的 `runs/coco640-eic7700-20261209-d16e06/release-index.json` 和 `runs/coco640-eic7700-20261209-d16e06/quality/metrics.json`。
+
+### 2. 合并 RK3588 同帧重复模型推理
+
+#### algorithm
+
+- RK3588 使用实际加载的 RKNN 载荷摘要及引擎配置识别可复用的执行器。包内模型文件改名、事件名、事件描述和事件目标标签均与执行器标识分离。前处理、类别表、NMS 等引擎配置参与匹配，复合 OCR 仍按其外部资产和来源路径识别。
+- 同一帧的相同模型只提交一次。各绑定保留自己的输出类别和置信度阈值。类型化 API 按目标实际通过的筛选条件填充 `source_aliases`，兼容接口返回通过任一绑定的目标并集。多个绑定通过同一个目标时只输出一份观测。 [执行器标识](../proj/media-agent/third_party/algorithm/rk3588Infer/model/model_config.cpp) · [结果路由](../proj/media-agent/third_party/algorithm/rk3588Infer/platform/rk3588/rk3588_backend.cpp)
+- 区域入侵与人群聚集的发布包 RKNN 载荷 SHA-256 同为 `224c46ac112416e51b24e9c4161baeebcdeb4a811a6618c174c355ca2a15c91d`。区域入侵输出 `person/car`，人群聚集还输出 `bus/truck`，两套筛选均作用于同一次执行的结果。
+
+#### 构建与板端验证
+
+- 在 92 的 SDK 202606 容器编译并安装 aarch64 `media_agent`、`algorithm` 及测试工具。79 的隔离测试目录为 `/home/firefly/workspace/rk3588-shared-model-20261209-ef8ada`，主程序、推理库和测试程序的 SHA-256 与 92 安装产物一致。
+- 使用 12 张固定交通图像逐帧对照。图像宽度为 1918 像素，两版走同一 CPU 前处理路径。仅在测试进程内统计 `rknn_run` 调用。现有板端业务进程在测试窗口持续运行。
+
+| 任务 | 每帧 RKNN 调用数 | 固定图像推理中位数 |
+|---|---:|---:|
+| 区域入侵与人群聚集 | 2 → 1 | 120.39 → 112.57 ms |
+| 加入安全帽与人员跌倒 | 4 → 3 | 189.59 → 105.50 ms |
+
+- 两组测试共 24 帧，新版每帧的目标均与旧版去重后的对象一致。类型化接口验证了两个事件的类别筛选和阈值隔离，且更名后的同权重配置仍只使用一个执行器。改动 IoU 的对照保持两次执行。模型工厂和跨实例共享执行器测试通过。
+- 四事件另用 1280×720 H.264 视频验证 MPP 解码后的推理路径。12 帧实际调用 `rknn_run` 共 36 次，三个模型分别绑定三个 NPU 核。板端结果保存在 `checks/validation.json` 和 `checks/video/video-results.json`。
+
+### 3. 定位 media_agent 无改动时重复链接
+
+#### 触发条件
+
+- `media_agent` 的 `scripts/build.sh` 每次先运行 CMake 配置。配置时使用当前时间重写 `build-<arch>/src/generated/build_info.h`，其中的 `BUILD_TIMESTAMP` 用于 `--version` 和启动日志。`main.cpp` 依赖该头文件，时间戳变化就会重新编译 `main.cpp.o` 并链接主程序。 [构建脚本](../proj/media-agent/scripts/build.sh#L236) · [时间戳生成](../proj/media-agent/cmake/MediaAgentBuildInfo.cmake#L13) · [版本输出](../proj/media-agent/src/main.cpp#L121)
+- `algorithm` 的脚本也会重新配置，依赖图中没有这个生成头。两种架构的第二轮构建均直接复用已有产物。 [algorithm 构建脚本](../proj/media-agent/third_party/algorithm/scripts/build.sh#L147)
+
+#### 增量构建验证
+
+- 在 92 的 SDK 202606 容器内以 `cdky` 用户连续执行两次 `./scripts/build.sh --target <arch> --jobs 16 --install`，沿用已有的 `RelWithDebInfo` 构建目录。两种架构的 Git 提交号均为 `d070ffa67938`。第二轮的 `BUILD_TIMESTAMP` 变化，均只重新编译 `main.cpp.o` 并执行一次主程序链接。
+
+| 架构 | `main.cpp` 开始编译至开始链接 | 链接至目标完成 | `media_agent` 第二轮总耗时 | `algorithm` 第二轮总耗时 |
+|---|---:|---:|---:|---:|
+| aarch64 | 7.63 s | 0.64 s | 8.55 s | 0.12 s |
+| riscv64 | 7.25 s | 1.68 s | 9.15 s | 0.13 s |
+
+- 在相同的已配置构建目录直接执行 `cmake --build` 和 `cmake --install`，两种架构均未触发编译或链接。切换执行用户后的首轮 riscv64 `algorithm` 构建重新链接了一次 `libcdky_eic7700_infer.so`，随后两轮均复用已有产物。原始计时在 92 的 `outputs/media-agent-relink-20261209-629878/cdky/builds.json`。
+
+### 4. 排查单通道四事件下 RK3588 推理耗时波动
+
+#### 板端复现与计时范围
+
+- 79 和 127 均运行 `media_agent 2.20.0`，各处理一路 2560×1440、25 FPS 的 HEVC 视频。任务均为区域入侵、人群聚集、安全帽和人员跌倒，`inference_frame_interval=0`。北京时间 14:43:17–14:43:53，经 RTSP 读取两板输出视频的 SEI，各取得 901 个 `infer` OSD 值。发布帧会沿用最近一次推理结果，因此 OSD 样本可重复使用同一次推理的计时。推理帧率取同一窗口内七条 5 秒日志的中位数。
+
+| 板端 | OSD 最小–最大 | P05 | P50 | P95 | 推理帧率 |
+|---|---:|---:|---:|---:|---:|
+| RK3588（79） | 47–91 ms | 53 ms | 66 ms | 85 ms | 14.8 FPS |
+| EIC7700（127） | 57–66 ms | 58 ms | 59 ms | 61 ms | 16.6 FPS |
+
+- 两板收流、解码、推流的帧率中位数均为 25 FPS。`infer` 从已解码帧进入推理后端开始，到同帧模型结果齐备结束，包含后端前处理、执行、取输出和张量解析。媒体代理随后执行跟踪和事件判断。 [计时位置](../proj/media-agent/src/detector/Detector.cpp#L84) · [OSD 取值](../proj/media-agent/src/pipeline/Pipeline.cpp#L733)
+
+#### RK3588 耗时分解
+
+- 79 的四个事件共用三个执行器。入侵和聚集共用 COCO，安全帽和跌倒各用独立执行器，三个 RKNN context 分别绑定 Core0、Core1、Core2。14:44 通过临时 uprobe 和调度事件得到 248 个完整帧，三个 `rknn_run` 调用同时在途的时长中位数为 34.4 ms，每一帧均由跌倒姿态模型最后返回。14:45 仅用函数探针复测 377 帧，全部仍由姿态模型最后返回，后端耗时中位数为 70.0 ms、P95 为 87.7 ms。 [模型提交与收集](../proj/media-agent/third_party/algorithm/rk3588Infer/src/edgeInfer.cpp#L182) · [Linux uprobe](https://kernel.org/doc/html/v6.14/trace/uprobetracer.html)
+
+| 同一批 248 帧的计时项 | 最快 20% 的中位数 | 最慢 20% 的中位数 |
+|---|---:|---:|
+| 推理后端总耗时 | 57.8 ms | 86.9 ms |
+| 姿态 RGA 前处理 | 6.0 ms | 8.3 ms |
+| 姿态 `rknn_run` | 42.9 ms | 56.3 ms |
+| 姿态 `rknn_outputs_get` | 6.6 ms | 17.9 ms |
+
+- 姿态引擎为四路输出设置 `want_float=1`。248 次取输出中有 246 次全程在 Cortex-A55 上运行。A55 的 `interactive` 策略下，约 408、600、1008 MHz 对应的取输出中位数分别为 17.9、12.0、6.6 ms，线程实际运行时间分别为 17.9、12.0、6.6 ms。`rknn_run` 的快慢组差值也包含约 6.4 ms 的 CPU 运行时间、2.0 ms 的就绪等待和 4.6 ms 的阻塞等待。 [姿态取输出](../proj/media-agent/third_party/algorithm/rk3588Infer/infer/src/yolov8_pose/yolov8PoseEngine.cpp#L224) · [RKNN 浮点输出接口](https://github.com/airockchip/rknn-toolkit2/blob/v2.3.0/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h#L388)
+- 两轮共 67 次 NPU 频率读数均为 950 MHz，`trans_stat` 频率切换计数全程为 0，NPU 温度为 37.0–37.9 °C。248 个完整帧均各执行三次 RGA 前处理，CPU 前处理入口计数为 0。长帧主要来自姿态模型的 RKNN 调用和受 A55 调频影响的浮点取输出，RGA 前处理贡献较小。
+
+#### 两个平台的耗时差异
+
+- 127 实际加载四个 640×640 执行器。两个 `1_7` COCO 事件包内的 `.model` 摘要一致，EIC7700 按整包摘要区分执行器。四个模型的 VPS 输入签名相同，同帧共享一次 VPS 前处理生成的 DMA 缓冲。同期 `/proc/esnpu/stat` 在 35.37 秒完成 2349 个 NPU 任务，约每推理帧四次，折合每四次约 50.9 ms 的 NPU 忙时。 [EIC7700 执行器标识](../proj/media-agent/third_party/algorithm/eic7700Infer/model/model_key.cpp#L58) · [VPS 结果复用](../proj/media-agent/third_party/algorithm/eic7700Infer/src/edgeInfer.cpp#L202)
+- RK3588 的三个模型并发执行，整帧仍由姿态分支的 RGA 前处理、RKNN 执行和浮点取输出决定。姿态模型取输出的中位数约 12 ms，慢时约 18 ms。EIC7700 的姿态后处理直接读取 SDK 提供的输出 DMA 缓冲。以上差值反映各板当前的视频流、模型包和推理实现。采样结束后清理了临时探针，两板沿用原进程继续处理平台任务。 [EIC7700 输出处理](../proj/media-agent/third_party/algorithm/eic7700Infer/infer/src/common/model_inference.cpp#L130)
+
+
+
+### 6. 统一 EIC7700 与 RK3588 的模型 key
+
+#### algorithm
+
+- 两个后端共用 `ModelResult.model_key` 计算函数。将配置中的 `model_type`、`model_name` 按顺序序列化成 JSON 数组，计算 SHA-256 后加 `model:` 前缀。两个字段都相同就得到同一个模型 key。 [公共模型标识](../proj/media-agent/third_party/algorithm/common/inference/model_identity.h#L33)
+- 执行器按平台、模型载荷摘要和运行配置识别。计算时去除打包写入的 `event_name`、`event_type`、`target_labels`、`target_label_count`、标签描述和 `class_names_output`，保留模型类别表、输入、输出布局及 NMS 等运行字段。EIC7700 还校验实际加载的量化表和输出顺序表。同名模型替换权重后保有原模型 key，新的载荷摘要使模型池建立对应的新执行器。 [EIC7700 执行器标识](../proj/media-agent/third_party/algorithm/eic7700Infer/model/model_key.cpp#L70) · [RK3588 执行器标识](../proj/media-agent/third_party/algorithm/rk3588Infer/model/model_config.cpp#L187)
+- EIC7700 对同路同帧的等效包只提交一次模型作业。类型化结果按各来源的置信度阈值填充 `source_aliases`，多个事件接受同一目标时仅输出一份观测。RK3588 按执行器签名和核编号从进程池取实例，模型文件更名后仍可复用等效执行器，结果 key 对应 `source_path` 的配置。 [EIC7700 绑定](../proj/media-agent/third_party/algorithm/eic7700Infer/src/edgeInfer.cpp#L90) · [RK3588 结果来源](../proj/media-agent/third_party/algorithm/rk3588Infer/platform/rk3588/rk3588_backend.cpp#L139)
+
+#### 构建和板端验证
+
+- 在 92 的 SDK 202606 容器对 `algorithm` 执行 `--target riscv64` 和 `--target aarch64` 两套交叉编译及安装，均启用 `--build-tests`。验证构建位于 92 的 `outputs/model-key-20261209-8c3415/algorithm/build-<架构>/install`。
+- 在 127 的 `/home/ubuntu/workspace/test/model-key-20261209-8c3415` 使用入侵、聚集、离开的三个正式 640×640 PKG 和固定测试图验证。三份整包得到同一模型 key，每帧记录一次 `ES_NPU_SubmitAsync`，五个目标按来源阈值正确返回。按两路当前的事件清单分别测试，每帧模型作业数为 A 路 3 个、B 路 4 个。另以同名模型检验权重字节变更和同一路径重新初始化，确认模型 key 保持一致且测试输入从 512 切换到 640。
+- 在 79 的 `/home/firefly/workspace/model-key-20261209-8c3415` 完成同帧共享、跨实例复用、类别过滤和置信度回归。入侵与聚集的两个绑定共用一个执行器，改变聚集配置中的 RKNN 文件名后仍共用同一执行器。两块板均在隔离测试进程验证新库，线上任务由原进程处理。
+
+#### 完整 media_agent 安装包与双路板端测试
+
+- 将 22 个模型 key 相关文件同步到 92 上的正式 `proj/media-agent/third_party/algorithm` 工程并逐个校验 SHA-256。在 SDK 202606 容器中构建并安装 `riscv64` 和 `aarch64` 两版 `media_agent`。两个安装包、校验文件和构建日志位于 92 的 `/home/cdky/workspace/github/cross-proj/outputs/ma-model-key-20261209-e6c7f0`。
+- 安装包解压到 127 的 `/home/ubuntu/workspace/test/ma-model-key-20261209-e6c7f0` 和 79 的 `/home/firefly/workspace/ma-model-key-20261209-e6c7f0`。两板的完整测试进程通过独立 IPC 接收 A、B 两路现有事件配置，推理间隔设为 20 帧，并关闭测试进程的告警和留档。两板上 A 路 4 个事件对应 3 个模型执行器，B 路 5 个事件对应 4 个，进程合计 7 个。127 的绑定日志同时确认聚集、离开与各自任务内的入侵共用模型 key，使用的聚集和离开包均为 640×640 的 `1_7` 版。
+- 79 的两路测试回推均读到推理 OSD，分别为 101 和 100 个含耗时的包。127 的测试进程启动时一次 VDEC 组创建冲突，自动重连后双路均完成推理和推流，并正常退出。127 隔离回推的一路初次采样未读到推理 OSD，随后在正式进程的两路回推各读到至少 125 个含推理耗时的包。79 的正式回推也通过同样检查。
+- 检查时，两板正式进程实际映射的推理库均与相应安装包中的推理库 SHA-256 一致，正式主程序与本次测试包主程序的 SHA-256 各不相同。正式双路近期连续 6 条五秒统计中，每板合计解码及推流约 50 FPS。推理合计为 127 的 22.4–22.8 FPS 和 79 的 18.6–19.0 FPS。逐板证据保存在 92 安装包目录中的 `board-127.json`、`board-79.json`。
+
+## 2026-12-08
+
+### 1. RK3588 单通道四事件推理性能排查
+
+#### 板端实测
+
+- 79 和 127 板端的 `media_agent` 均为 `2.20.0`，两块板的主程序和推理库 SHA-256 分别与 92 对应架构的安装产物一致。两板各运行一路 2560×1440 视频，平台均下发区域入侵、人群聚集、安全帽和人员跌倒，且 `inference_frame_interval=0`。两路视频来自同一 RTSP 主机的不同流路径。
+- 北京时间 15:23–15:28，每板取 `log/media_agent.log` 中 60 条 5 秒统计。两板收流、解码和推流的中位数均为 25.0 FPS。RK3588 推理为 4.6 FPS（4.4–5.0），EIC7700 为 21.6 FPS（18.6–21.8），EIC7700 现场 OSD 显示约 45 ms。
+- OSD 的 `infer` 取 `AlgoDetector` 对推理后端的调用耗时，含模型前处理、执行和张量后处理。解码以及上层跟踪、事件判断在计时区间之外。 [计时位置](../proj/media-agent/src/detector/Detector.cpp) · [OSD 取值位置](../proj/media-agent/src/pipeline/Pipeline.cpp)
+
+#### RK3588 耗时分解
+
+- 在运行中的 79 板进程上用临时 uprobe 采集 48 个完整推理帧。端到端中位数为 218.98 ms，P95 为 241.86 ms。每帧四次 `rknn_run` 按下表顺序执行，采样中调用之间均无重叠。每帧四次调用总耗时中位数为 170.57 ms，约占端到端的 78%。
+
+| 事件 | 模型处理耗时中位数 | `rknn_run` 中位数 |
+|---|---:|---:|
+| 区域入侵 | 48.41 ms | 41.01 ms |
+| 人群聚集 | 51.20 ms | 42.98 ms |
+| 安全帽 | 47.67 ms | 41.85 ms |
+| 人员跌倒 | 79.81 ms | 52.66 ms |
+
+- 四次 RGA 前处理合计中位数为 19.79 ms。采样捕获 195 次 RGA 入口，CPU 前处理入口计数为 0。姿态模型的 `rknn_outputs_get` 另花费 17.74 ms（中位数），该模型对全部输出请求浮点格式。 [姿态推理和取输出](../proj/media-agent/third_party/algorithm/rk3588Infer/infer/src/yolov8_pose/yolov8PoseEngine.cpp)
+- RK3588 使用 RKNN Runtime `2.3.0` 和 RKNPU 驱动 `0.9.8`。44 次读数中，NPU 频率均为 950 MHz，Core0 负载为 57–68%，Core1 和 Core2 均为 0%。模型初始化沿用 RKNN 默认核选择，`EdgeInfer::inferEachModel()` 在下发下一模型前同步等待当前执行器返回。采样结束后移除了临时探针，两板进程持续运行。 [RK3588 模型调度](../proj/media-agent/third_party/algorithm/rk3588Infer/src/edgeInfer.cpp) · [执行器阻塞等待](../proj/media-agent/third_party/algorithm/common/inference/model_executor.h)
+
+#### 重复执行与平台差异
+
+- 在 91 校验两个发布包与 79 部署包的 SHA-256 一致。`area_intrusion_rk3588_1_5.pkg` 和 `crowd_gather_rk3588_1_2.pkg` 内的 RKNN 权重 SHA-256 均为 `224c46ac112416e51b24e9c4161baeebcdeb4a811a6618c174c355ca2a15c91d`。用包内配置与资产摘要重算出 79 日志中的两个执行器 key。剩余差异来自 `event_name`、`event_type`、中英文描述、标签描述和目标标签等业务元数据，这些字段进入执行器 key，导致同一帧执行两次 COCO 网络。`class_names_output` 已由每个任务绑定独立保留。 [RK3588 执行器标识](../proj/media-agent/third_party/algorithm/rk3588Infer/model/model_config.cpp)
+- 79 上两个 COCO 包的文件名带 `512`，运行时输入实际为 640×640。127 上前两个事件共用同一 512×512 COCO 包，初始化显示四个事件对应三个模型。127 的安全帽、跌倒模型还具有相同的 640×640 VPS 前处理签名，可以复用同帧前处理结果。 [EIC7700 模型去重与前处理复用](../proj/media-agent/third_party/algorithm/eic7700Infer/src/edgeInfer.cpp)
+
+### 2. 核对 EIC7700 单 NPU 多模型调度
+
+#### 历史记录与官方接口
+
+- 历史压测将三路同模型业务从约 52.5 FPS 提升到 75.089 FPS，NPU 忙时从约 66.8% 提升到 96.620%。三路执行器让驱动持续有任务可取，前后处理引起的 NPU 空闲时间缩短。 [历史实测 §4.3](EIC7700边缘设备npu计算能力实测.md#43-media-agent-饱和压测与修复)
+- ENNP 开发者手册 §1.1 描述 Stream 的任务顺序，§3.3.1.31 和 §3.3.1.36 定义异步提交和完成查询。ENNP 用户手册 §4.1 将 Device 定义为一个物理 NPU 执行单元，并明确不同 Device 上的任务可并行执行。 [ENNP 开发者手册 v1.0](../proj/pipeline_20260630/file/ENNP开发者手册_CN_v1.0.pdf) · [ENNP 用户手册 v3.0](../proj/pipeline_20260630/file/ENNP用户手册_CN_v3.0.pdf)
+
+#### 驱动与板端核验
+
+- 127 板为 HiFive Premier P550，运行 `6.6.138-2026-eic7700`。平台设备和 `/proc/esnpu/stat` 均只显示 `npu0` 对应的物理设备。板上驱动模块 `eic7700_npu` 为 `1.1.0`，已加载模块与磁盘文件的 Build ID 均为 `16c440ff47fc680a98e4ec4ee8ff75db81aa7ab0`。
+- SDK 202606 的 `npu_frame_schedule()` 要求两个交替槽位都空闲才向 E31 下发一个 `FRAME_READY`。前一任务收到 `FRAME_DONE` 后，驱动清空槽位并重新调度队列。对 127 板模块反汇编，确认实际加载的版本同样会检查两个槽位。单个 `npu0` 因而逐个执行模型任务。应用的 `npu_max_inflight=3` 允许多个请求在途并等待该设备。 [下发条件](https://github.com/eswincomputing/linux-stable/blob/fc6038c00e006226e3bd504d2679c534eabf5503/drivers/soc/eswin/ai_driver/npu/scheduler.c#L133-L145) · [完成处理](https://github.com/eswincomputing/linux-stable/blob/fc6038c00e006226e3bd504d2679c534eabf5503/drivers/soc/eswin/ai_driver/npu/scheduler.c#L263-L305)
+- SDK 20250730 的旧驱动只检查即将使用的一个槽位，允许第二个任务提前下发到固件。这段历史源码能确认下发深度，两个模型的实际计算是否重叠仍需固件调度或硬件时间线证据。 [旧 SDK 调度代码](https://github.com/eswincomputing/linux-stable/blob/21d51d57d6ede8638cb971133d42d680ff6f421f/drivers/soc/eswin/ai_driver/npu/scheduler.c#L143-L157)
+- 同一视频帧可以在应用层分发给多个模型，异步入队并按帧汇合各自结果。采用 127 当前驱动时，可能缩短的部分是 NPU 排队空隙和前后处理等待，模型的 NPU 执行时间仍逐个累加。此次核验基于历史数据、SDK 和板端模块的只读检查。
+
+### 3. 验证 RK3588 同帧多模型跨核并发
+
+#### 板端对照
+
+- 在 79 板使用已部署的 RKNN Runtime `2.3.0` 和 RKNPU 驱动 `0.9.8`。独立测试进程用板端两个生产包中的 COCO 和安全帽模型各建一个 RKNN context，分别绑定 `RKNN_NPU_CORE_1` 和 `RKNN_NPU_CORE_2`。两模型收到同一张 640×640 RGB 合成帧。生产 `media_agent` 持续在 Core0 处理平台任务。
+- 两个 context 的模型和绑核方式保持相同，预热后交错执行串行与并发，每种方式各 8 轮。计时从首个模型开始 `rknn_run` 到最后一个模型完成 `rknn_outputs_get`。两个输出就绪的中位数从 **91.38 ms** 降到 **43.91 ms**。并发时两个执行区间的重叠中位数为 **43.12 ms**。Core1 和 Core2 的中断计数分别增加 1120 和 1100，两模型的输出字节校验值在各轮一致。测试结束后清理了板端临时目录。
+
+#### 调度结论
+
+- RKNN 可按 context 选择独立的 Core0、Core1 或 Core2。公开 RKNPU 调度代码按核维护任务队列，79 板对照验证了同一设备的两个核心可同时计算同帧的不同模型。 [RKNN 2.3.0 核选择接口](https://github.com/airockchip/rknn-toolkit2/blob/v2.3.0/rknpu2/runtime/Linux/librknn_api/include/rknn_api.h) · [RKNPU 按核调度](https://github.com/rockchip-linux/kernel/blob/develop-5.10/drivers/rknpu/rknpu_job.c#L494-L525)
+- 优化前，RK3588 `EdgeInfer::inferEachModel()` 在帧内逐个等待模型执行器。此次对照给出了两个模型的 RKNN 执行与取输出耗时，正式整帧收益还取决于预处理、输出转换和后处理。下面的第 4 项记录了程序改动和整帧实测。
+
+### 4. 跨平台共享帧内推理调度与 RK3588 三核并发
+
+#### algorithm
+
+- 公共模型执行器新增异步提交。两平台先提交同一帧的模型任务，再按模型顺序收集结果。提前退出时也等待已提交任务，确保借用的帧内存和 DMA 缓冲在模型完成前保持有效。 [公共帧内调度](../proj/media-agent/third_party/algorithm/common/inference/frame_model_jobs.h)
+- RK3588 按模型顺序将 RKNN context 轮流绑定到三个 NPU 核。多于三个模型时，多个 context 复用同一个核，由驱动排队。相同模型列表使用一致的核分配，在相同核上继续共享执行器。最终版保留原有模型分组，四事件中的两个 COCO 包继续使用各自的执行器和结果。 [模型分配](../proj/media-agent/third_party/algorithm/rk3588Infer/src/edgeInfer.cpp) · [RKNN context 初始化](../proj/media-agent/third_party/algorithm/rk3588Infer/infer/src/model_base.cpp)
+- EIC7700 沿用同帧 VPS 结果复用和现有设备队列。应用层可在 NPU 执行前一项时准备其他模型的输入或处理已完成的输出。共享同一预处理 DMA 缓冲的 SDK 调用受同一把锁保护，NPU 仍逐项执行。 [EIC7700 帧内调度](../proj/media-agent/third_party/algorithm/eic7700Infer/src/edgeInfer.cpp)
+
+#### 构建与板端验证
+
+- 将源码同步到 92 的正式交叉编译目录。在 `cross-proj-cdky` 容器使用 SDK 202606，完成 `media_agent` 与 `algorithm` 测试程序的 aarch64 和 riscv64 编译安装。拷贝到隔离测试目录并校验主程序、推理库和测试程序的 SHA-256。79 使用 `/home/firefly/workspace/inference-concurrency-20261208-adcdf268/media-final` 和同级 `algorithm-final`，127 使用 `/home/ubuntu/workspace/test/inference-concurrency-20261208-adcdf268/media` 和同级 `algorithm`。
+- 使用模拟平台下发单通道四事件任务。每块板的新旧版使用同一 2560×1440、25 FPS RTSP 源和同一组模型包，各丢弃 6 帧预热后取 60 个已完成的推理帧。推理帧率按该窗口的帧完成时间戳计算。
+
+| 板端 | 推理中位数 | 推理 P95 | 实测推理帧率 |
+|---|---:|---:|---:|
+| RK3588（79） | 220 → 103 ms | 240 → 115 ms | 4.54 → 9.74 FPS |
+| EIC7700（127） | 45 → 39 ms | 45 → 40 ms | 21.71 → 24.56 FPS |
+
+- 79 的最终版日志显示 4 个执行器使用核掩码 `1, 2, 4, 1`，有 41 次采样读到三个核都有负载，旧版只读到 Core0 有负载。四模型以及加上火焰检测的五模型测试各输入 12 张有目标的固定图像，每组新旧版逐帧输出全部一致。五模型使用核掩码 `1, 2, 4, 1, 2`，该固定图像测试的推理中位数从 349.27 ms 降至 123.56 ms。模型共享、工厂接口和独立阈值测试通过。
+- 79 的旧版在默认 RGA 路径重复处理同一组图像时，12 张中有 3 张的模型输出有差异。固定图像对照使用宽度 1918 像素的图像触发 CPU 前处理。Rockchip 文档记录了 RGA2 与 RGA3 的缩放采样差异。实况性能测试沿用板端默认 RGA 路径。 [Rockchip RGA FAQ Q2.22](https://github.com/airockchip/librga/blob/main/docs/Rockchip_FAQ_RGA_CN.md)
+- 127 初次隔离启动出现堆分配错误，按安装包默认库搜索路径复测后新旧版正常退出。独立推理工具使用固定 H.264 录像验证 32 帧，128 条模型结果全部一致。此次测试使用隔离实例，平台模拟关闭对外告警、抓拍和录像。
+
+## 2026-12-07
+
+### 1. 将 RK3588 推理接入 algorithm
+
+#### algorithm
+
+- 新增 `rk3588Infer`，以 `edgeDeploy` 的 `d53f99c` 为迁移基线，复用 RGA 前处理、RKNN 模型执行及模型后处理。兼容入口保留每个任务绑定的阈值和类别过滤，以及 Pose 关键点、旋转框、分割掩码和 OCR 字段。模型包加载和日志使用 `algorithm` 的公共实现。
+- 新增 `create_rk3588_backend()`，支持检测和姿态的类型化结果、模型来源及逐模型状态。提供独立的 `rk3588_infer_api_test`，覆盖工厂契约和图片推理。
+- `algorithm::inference` 按构建目标选择 EIC7700 或 RK3588。RK3588 可通过 `ALGORITHM_RK3588_DEPS_ROOT` 指定离线 SDK 资源，兼容现有 `edgeDeploy/3rdparty` 布局。安装阶段交付 RKNN Runtime 和推理所需的 OpenCV 依赖。 [构建和板端测试说明](../proj/media-agent/third_party/algorithm/README_CN.md#rk3588-板端模型测试)
+
+#### media_agent
+
+- 两种架构均通过 `algorithm::inference` 链接目标推理库。`AlgoDetector` 使用现有 `EdgeInfer` 接口接收结果，随后执行格式转换、跟踪及事件判断。
+
+#### 构建与验证
+
+- 在 92 的 SDK 202606 容器中，以 `media-agent` 的 `4c93d9c` 和 `algorithm` 的 `a1a6daa` 为基线构建。`algorithm` 的 aarch64 独立构建及 API 测试程序通过，`media_agent` 的 aarch64 与 riscv64 整包构建及安装通过。aarch64 构建的配置、跟踪和事件测试在 QEMU 中通过。
+- 79 板隔离验证目录为 `/home/firefly/workspace/rk3588-infer-validation.m7BcOX`。安全帽加密包在兼容和类型化入口均检出 2 个目标。带 stride 的 NV12 DMA-BUF 输入与旧库的类别、分数及框坐标一致。Pose 两个入口均检出 4 个人体，兼容入口为每个人体输出 17 点。交换同引擎两个绑定的 `0.8` 和 `0.5` 阈值顺序后，仍输出 4 个独立目标。新整包通过 `ldd` 和 `--version` 检查。
+- 127 板使用新整包中的 EIC7700 推理库，在 `/home/ubuntu/workspace/test/rk3588-integration-eic-regression.0EXXLC` 完成 84 张安全帽图片回归，生成 84 条结果。两板均使用隔离目录进行验证。RK3588 独立视频解码及持续流回放工具留待后续扩展。
+
+### 2. 对齐 RK3588 流测试架构与共享模型执行器
+
+#### algorithm
+
+- `rk3588Infer` 按 `infer`、`preProcess`、`postProcess`、`model` 和 `platform/rk3588` 组织推理代码，并增加 `avDemux` 和 `vdec` 测试模块。独立 `--build-tests` 生成 `rk3588_stream_infer_test`，支持图片、目录、H.264/H.265 视频文件和 RTSP，可输出逐帧 JSONL、标注图和 MPP 编码的带标注裸流。
+- 参考 EIC7700 的 `b7f5e2360a` 实现进程级 `ModelService` 和 `ModelExecutor`。执行器按模型资产摘要及有效运行配置复用，在 worker 上创建和释放 RKNN context，并通过有界队列串行执行请求。各实例独立保留原有阈值和类别筛选；最后一个引用退出后释放模型资源。
+
+#### media_agent
+
+- aarch64 通过原有 `EdgeInfer` 接口使用共享执行器。解封装、MPP 编解码和流测试源文件由独立测试目标管理。构建对象与 ELF 动态依赖检查确认，`libcdky_rk3588_infer` 的生产构建仅包含推理所需文件和依赖。
+
+#### 构建与验证
+
+- 在 92 的 SDK 202606 容器中完成 `algorithm` aarch64 带测试构建和 `media_agent` aarch64 整包安装。79 板使用上一版已编译的 API 测试程序加载新库，安全帽样图仍检出 2 个目标。
+- 在 79 的 `/home/firefly/workspace/rk3588-stream-validation.uJlonG` 完成图片、H.264 MP4、H.265 MP4 和本机 RTSP/TCP 流测试。H.264 完整读取并编码 18 帧，H.265 按帧上限读取并编码 5 帧。RTSP/TCP 重复运行两次，每次均输出 6 帧检测和 6 帧 H.264，实际输出码流用 `ffprobe` 核对帧数。Pose JSON 配置通过类型化入口检出 4 人。并发 API 试验中两个实例复用同一个执行器，不同阈值分别得到 2 和 0 个目标，释放实例后模型执行器退出。 [复测命令](../proj/media-agent/third_party/algorithm/README_CN.md#rk3588-板端模型测试)
+
+### 3. 同步到 92 并在正式工程目录构建
+
+#### 同步与验证
+
+- 将 `media-agent` 的 RK3588 接入、`algorithm` 的推理模块和独立测试，以及本日相关日志同步到 92 的 `/home/cdky/workspace/github/cross-proj`。同步后逐文件核对 SHA-256。
+- 在 SDK 202606 容器中从 `/workspace/proj/media-agent` 和 `/workspace/proj/media-agent/third_party/algorithm` 构建。两个工程的 aarch64 和 riscv64 共四套产物均安装到各自的 `build-<架构>/install`。aarch64 使用目标 sysroot 在 QEMU 运行工厂冒烟测试和流测试帮助命令。ELF 检查确认两套 `media_agent` 分别链接 RK3588 和 EIC7700 推理库。
+- 上一版安装目录保留为各构建目录下的 `install.before-rk3588-sync-*`，原地构建日志保存在 `build-<架构>/rk3588-sync-*.log`。
+
+### 4. 对齐 RK3588 模型插件层
+
+#### algorithm
+
+- 在 `rk3588Infer/model` 增加 `ModelPlugin`、`ModelPluginRegistry` 和按模型族划分的 `plugins/`。注册表承接原执行器中的 13 个模型类型及兼容别名，并为公开后端提供检测和姿态的类型信息。
+- `ModelExecutor` 通过插件接口在共享 worker 上加载模型、执行推理及释放资源。插件沿用现有 RKNN 引擎、RGA 前处理和模型后处理。上层继续使用 `EdgeInfer` 或类型化后端。
+
+#### 构建与验证
+
+- 在 92 的 SDK 202606 容器中，从正式工程目录完成 `algorithm` aarch64 带测试构建和 `media_agent` aarch64 整包构建及安装。QEMU 工厂测试覆盖全部注册项。ELF 检查确认 `media_agent` 链接 `libcdky_rk3588_infer.so`，该推理库仅链接推理依赖。
+- 在 79 的 `/home/firefly/workspace/rk3588-plugin-validation.uoyjZO` 完成实板回归。安全帽加密包通过兼容接口检出 2 个目标，并发请求共用同一执行器且阈值隔离。Pose 类型化入口和重复配置绑定均输出 4 人，后者每人有 17 个关键点。H.264 流输出 4 条含检测结果的逐帧记录及 4 帧编码码流。
+
+### 5. 统一平台推理接口与模型执行器
+
+#### algorithm
+
+- 将 EIC7700 的 YOLOv5、YOLOv8 检测、YOLO26、YOLOv8 姿态和分类各自放入 `infer/src/`。插件目录登记模型类型与工厂，模型实现复用 VPS 前处理和 ENNP 推理基类。
+- 新增平台无关的 `create_inference_backend()`。两个后端共用帧描述、模型阈值、输出类型和结果状态。RK3588 的旋转框、分割掩码、人脸和 OCR 字段通过同一结果协议返回。
+- 将有界队列、worker 启停和进程级模型池放入 `common/inference/`。EIC7700保留多 lane 调度和帧内预处理复用，RK3588 对等效模型资产使用单 lane。
+
+#### media_agent
+
+- 检测器通过统一推理工厂初始化和执行。模型置信度按配置路径顺序传入，姿态关键点通过统一结果传给事件模块。流内原始帧格式、帧号和时间戳均通过公开帧描述交付。
+
+#### 构建与验证
+
+- 在 92 的 SDK 202606 容器内，从两个正式工程目录分别构建并安装 aarch64 和 riscv64 产物。ELF 符号检查确认两种 `media_agent` 均调用 `create_inference_backend()`。两板的 `media_agent --version` 检查均通过。
+- 127 板在 `/home/ubuntu/workspace/test/algorithm-unified-validation.s3VpKW` 完成 YOLOv8 安全帽检测、姿态、分类和 YOLO26 的统一接口回归。重复绑定安全帽模型只产生一组结果。安全帽与反光衣模型共享同帧预处理。逐模型阈值和兼容流入口通过。YOLOv5 本轮验证到 riscv64 编译。
+- 79 板在 `/home/firefly/workspace/algorithm-unified-validation.LygrBa` 完成检测、姿态、分割、OCR 和人脸模型的接口回归。安全帽并发请求共用一个执行器，两个阈值分别得到 2 个和 0 个目标。统一接口通过逐模型阈值验证，H.264 样例输出 4 帧检测和 4 帧编码。现有 OBB 零拷贝后处理要求 INT8 输出，仓库里的 FP16 样例返回模型推理失败。
+
+### 6. 按模型拆分 EIC7700 前处理、推理和后处理
+
+#### algorithm
+
+- `infer/src/` 和 `infer/include/eic7700_infer/` 按 YOLOv5、YOLOv8 检测、YOLO26、YOLOv8 姿态和分类建立对应目录。模型配置加载、ENNP 执行和共享检测流程归入公共实现，模型注册指向各自的推理类。
+- `postProcess/` 按模型建立对应目录。YOLOv5 的锚框读取、INT8 张量解码和 NMS 从推理文件移入独立后处理。YOLOv8 和 YOLO26 共用检测后处理接口，各自校验和解析自己的输出张量。
+- `preProcess/yolov8_cls/` 包含分类的 RGB 默认值和居中裁剪实现。`preProcess/yolov8_det/` 包含旧图片入口的 CPU 前处理。VPS 执行和通用缩放几何由 `preProcess/common/` 复用。
+
+#### 构建与验证
+
+- 在 92 的 SDK 202606 容器内，从正式工程目录完成 `algorithm` 和 `media_agent` 的 riscv64 构建及安装。生产构建包含五种模型各自的推理和后处理文件。启用 OpenCV 的旧图片兼容目标在独立构建目录通过编译和链接检查。
+- 在 127 的 `/home/ubuntu/workspace/test/eic7700-model-layout.3CyCcY` 回归安全帽检测、姿态、分类、YOLO26 和多模型复用。五组 API 输出与拆分前一致，兼容图片流输出的类别、分数和框坐标逐项一致。逐模型阈值和 `media_agent --version` 检查均通过。
+- YOLOv5 使用三组板端合成 INT8 DMA 张量验证锚框解码、归一化坐标和 NMS。两个重叠候选合并为一个目标。该用例覆盖后处理，完整模型推理仍需对应的 YOLOv5 模型包。
+
+## 2026-12-03
+
+### 1. 保留低置信难例并简化 LabelMe 审核
+
+#### vision-pipeline
+
+- 草稿默认沿用入选帧的原有框。对原框显式设预填阈值时，整帧被过滤会回退保留原框，摘要分别记录空草稿和回退帧。补齐教师 PT 与类别映射参数，烟火实操和自动验证使用 `--rename-class fire=other`。
+- 新批次使用同级 `draft/` 与 `approved/`。人工审核直接回传所选 JSON，验证用 `cp -a` 直接复制草稿。YOLO 导出读取实际批准文件并关联草稿来源，跳审通过 `--validation-only` 保留流程证据。移除了原审核提交脚本。 [烟火操作](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi_fire.md) · [安全帽操作](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi_hardhat.md)
+- 脚本参数按入口分别列出必填项、可选项、枚举、范围、默认值与用途，并补充条件必填关系。 [参数总手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md)
+
+#### 验证
+
+- 91 的 `test_2026120309` 处理 20 张烟火样图和一段 10 分钟山西安全帽录像。阈值为 0.95 时，9 份烟火和 2 份安全帽草稿均保留原框。烟火草稿有 12 个 `fire` 框改标为 `other`。两种模型分别运行了教师 PT 预标注。
+- 回归覆盖仅回传选定 JSON、跳审复制、历史批次导出和标注复用。实际样本完成跳审导出、训练、三平台转换和四份候选 PKG 校验，四份包的清单均保留跳审标记。汇总可查 91 上的 `runs/project/shanxi/validation/test_2026120309/verification.json`。
+
+### 2. 按模型 ID 选择抽帧覆盖策略
+
+#### vision-pipeline
+
+- 抽帧命令省略 `--coverage-profile` 时，`--model ppe5` 自动选择 `hardhat`，其他模型默认 `generic`。显式指定的策略优先。命令帮助与参数手册同步更新。
+
+#### 验证
+
+- 本地通过 6 组参数解析与策略选择检查，覆盖默认值、显式指定和关闭覆盖模式的情况。
+
+## 2026-12-02
+
+### 1. 缩小 LabelMe 审核文件并统一 PPE 五类模型目录
+
+#### 审核标注
+
+- 在 91 核对 SCJJ 场景的 3273 份基础审核 JSON。其中 819 份 `imageData` 是 Base64 编码的完整图片，解码后与 `imagePath` 所指原图字节一致。将它们设为 `null` 后，JSON 文件总大小从 1.88 GiB 降至 9.77 MiB。逐份核对图片仍可读取。 [LabelMe 文件读取实现](https://github.com/wkentaro/labelme/blob/v7.2.0/labelme/_label_file.py#L279-L294)
+
+#### 训练数据与模型
+
+- 五类模型 ID 统一为 `ppe5`，类别顺序为 `person,hardhat,vest,no_hardhat,no_vest`。场景 `scjj` 的原片仍由 `data/project/scjj/origin/` 管理。基础审核材料位于 `data/project/scjj/labelme/ppe5/legacy-base-review/reviewed/`，其训练集位于 `data/dataset/ppe5/`。训练与三平台的活跃模型目录、任务配置及对应的山西批次引用同步迁移。
+- 核对后转为相对符号链接的训练图片共 11403 个路径。SCJJ 场景的基础训练集有 3273 张，山西烟火有 250 张现场图和 4325 张基础图，山西 PPE 有 309 张现场图和 3246 张基础图。现场图直达各自 `reviewed/images/`，基础图回到原始数据所在目录。山西的图片链接释放约 4.35 GiB 文件系统空间。基础 PPE 图片原先通过硬链接共享文件内容，改用相对符号链接增加约 12.8 MiB 的链接开销。
+- 调整基础 LabelMe 转换及项目数据混合脚本，后续训练集使用相对图片链接和独立的 YOLO 标签。手册记录 LabelMe 外置图片保存方式与训练集下载打包命令。 [工作流程](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md) [山西操作手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi.md)
+
+#### 验证
+
+- 在 91 的训练容器重新转换 3273 份基础审核标注，并使用 Ultralytics 校验三套训练集的图片路径和 YOLO 标签路径。划分、样本顺序、重复采样和类别顺序比对一致。用一份山西审核样本验证提交、导出、混合和下载解包。EIC7700 以 `--tasks ppe5 --dry-run` 通过量化命令验证。
+- 两个已发布的 RK3588 包 `fire_detection_rk3588_1_3.pkg`、`hardhat_detection_rk3588_1_6.pkg` 及来源 RKNN 的 SHA-256 与原发布记录一致，`release.json` 指向可读取的训练元数据、校准构建记录和量化模型。迁移及验证记录位于 91 的 `runs/ppe5-migration/20261202/`。
+
+### 2. 山西全量原片验证与多场景训练组合
+
+#### 流程与代码
+
+- 将山西烟火和安全帽拆成独立的验证命令，使用同一个按北京时间小时生成的批次名 `test_2026120212`。两条链递归读取场景 `origin`，以两秒间隔覆盖原片并保留逐源时间戳。原片抽帧、难例、跳审标注、现场 YOLO 数据和训练混合快照按模型、场景和批次定位。 [山西操作手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi.md)
+- TRT 抽帧器对本地视频只在命中采样时间时读取 BGR 像素，利用现有资源探测并行处理源文件。两条链共用 GPU 锁，训练限制数据加载进程。用同一 10 分钟录像比较改动前后，300 条采样记录一致，实际用时 43.72 秒和 17.20 秒。
+- 新增 `compose_datasets`。配方显式选择基础集、多个场景及批次，支持抽样预算、按类别重复训练、按录像或点位隔离、独立验证与测试集。检查同图、同帧重叠及冲突标签，保留独立的 YOLO 标签和审核图片链接。训练入口支持早停、冻结层和余弦学习率，手册说明固定评估划分和回归指标的对照微调方式。 [多场景配方](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md#多场景检测数据配方)
+
+#### 数据核验
+
+- 烟火基础集有 54 组内容相同、标签不同的训练图片。本次配方以 `label_conflicts: exclude_train` 隔离 108 个训练条目，记录在混合集的 `label_conflicts.jsonl`。PPE 人工审核数据组合复核了 1800 张基础训练图、201 张山西训练图、685 张验证图和 54 张留出测试图。
+
+#### 验证
+
+- 两条链均覆盖 11 段原片。每种模型的解码总数为 2,389,517，逐源与 FFprobe 的视频包计数一致，各采样 47,804 帧。抽帧耗时烟火 12 分 18 秒、安全帽 14 分 46 秒。
+- 烟火现场数据有 836 项，混合训练和验证名单为 1220、192 项。安全帽现场数据有 440 项，混合名单为 824、192 项。比较在各自固定的验证集上完成，mAP50 分别为 0.1944 → 0.1322 和 0.9685 → 0.9567。本次烟火验证集的烟雾真值为 0。
+- 两条链均通过三平台转换、TRT 单图推理、RKNN 加载及模拟器推理，四份候选包通过产物及来源校验。127 的烟火、安全帽任务均成功加载，分别记录三次单路成功心跳及 45 帧回放输出。79 SSH 超时，实板回放待验证。证据目录为 91 上的 `runs/project/shanxi/validation/test_2026120212/`。
+
+### 3. 复用事件配置并验证山西模型优化流程
+
+#### 配置、手册和发布
+
+- vision-pipeline 打包直接读取 `configs/Event.yaml`，根据事件类型、目标类和告警描述生成包配置并记录 SHA-256。山西验证批次复用该文件，板端测试代理直接引用安装目录中的 `config/Event.yaml`。
+- 山西手册补齐烟火与安全帽的逐步命令，统一使用北京时间小时批次 `test_YYYYMMDDHH`。包含人工审核回传和跳审、基础集与多场景批次配方、官方预训练与基础 PT 微调、同划分对比、三平台转换与评估，以及两个平台的候选打包、模拟下发和正式发布。 [山西操作手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi.md)
+- RK3588 的独立推理程序可以导出逐图 JSONL。三平台和候选 PT 使用同一验证图片和真值评估。发布命令校验版本、配置、载荷及训练来源，已用历史审核批次在独立发布目录验证入库和版本冲突。
+
+#### 完整流程验证
+
+- 91 上的 `test_2026120215` 对两个模型分别采样 47,804 帧，逐片复核 11 段录像的解码覆盖。将烟火 836 份、安全帽 440 份草稿复制到各自的跳审标签目录，核对标签内容及图片后完成组集、基础 PT 微调、三平台转换和打包。两个模型的固定验证集各为 192 张。基础到候选 PT 的 mAP50 分别为 0.1944 → 0.1322 和 0.9685 → 0.9567。
+- 六组板端及 TRT 精度对照全部收齐。127 和 79 分别加载两种事件包，四次运行均收到成功 ACK、三次成功心跳及 45 帧回推，安全帽各触发两次告警。烟火候选在已知火焰正片及现场负片的告警均为 0 次。现有烟火发布包在同一正片上分别触发 6 次和 5 次告警。本轮烟雾真值为 0。
+- 四个验证包保存在 `runs/project/shanxi/validation/test_2026120215/weights/` 并带有 `validation_only` 标记。评估、模拟下发、复跑和校验汇总见同批次的 `verification.json`。
+
+### 4. 拆分山西烟火和安全帽操作手册
+
+#### 文档
+
+- 将抽帧、挖掘、标注、组集、训练与评估拆成两份独立的模型手册。命令直接写出模型、批次和路径，并注明执行位置、用途、关键参数及产物。 [山西烟火操作手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi_fire.md) · [山西安全帽操作手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi_hardhat.md)
+- TensorRT、RK3588 和 EIC7700 分节说明转换与评估，两个板端各自列出打包、模拟下发及发布命令。总手册维护参数说明，原山西手册作为入口保留验证结果及历史记录。 [参数手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md) · [山西验证与历史记录](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi.md)
+
+## 2026-12-01
+
+### 1. 按模型与批次归档山西数据、训练和量化产物
+
+#### 目录与脚本
+
+- 在 91 将 `fire_shanxi` 归入 `fire/shanxi/20261124-legacy-rk3588-1_3`，将 `hardhat_shanxi` 归入五类模型 `scjj/shanxi/20261124-legacy-rk3588-1_6`。历史数据集使用实体图片和标签，保留原划分及重复采样名单。原始量化输入 PT、ONNX、RKNN 和校准文件进入各自的权重目录。对应训练试验按 PT 内的参数定位后进入 `runs/train`。
+- 两份历史 RKNN 的 SHA-256 与 `fire_detection_rk3588_1_3.pkg`、`hardhat_detection_rk3588_1_6.pkg` 的包内载荷一致。对应 `.release.json` 关联量化件、PT、训练试验和数据集。历史权重与发布清单同步至本地。
+- 抽帧和标注按模型 ID 与批次写路径，安全帽覆盖策略由参数指定。混合数据集支持冻结快照及实体文件导出。PT 归档和 EIC7700 转换接收显式的项目输入和输出。RKNN 校准保留样本路径扩展名。加密打包校验量化与 PT 的来源并写发布清单，跳审标记随流程保留。 [参数手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md)
+
+#### 实测
+
+- 91 用山西既有录像完成烟火和安全帽抽帧、挖掘、跳审提交、混合、训练、对照评估和三平台转换。烟火基础验证集与测试集有重复样本，本次选用 `train,val`。可移植数据归档逐对校验通过。TRT 两个 engine 完成单图推理，四份候选 PKG 的载荷和发布清单通过摘要验证。
+- 127 通过模拟平台下发两份 EIC7700 候选包，烟火和安全帽均收到成功 ACK，回放拉流为 280、284 帧。79 恢复后下发两份 RK3588 候选包，均收到成功 ACK，稳定推理约 15 帧/秒，回放拉流为 295、311 帧，安全帽触发 `no_hardhat` 告警。两份跳审训练的指标与两块板的验收日志见 91 的 `runs/project/shanxi/validation/20261201-structure-smoke/`。 [山西操作手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi.md)
+
+### 2. 简化 LabelMe 目录和审核数据链接
+
+#### 实现与验证
+
+- 将 `draft/`、`reviewed/` 以及跳审验证使用的 `validation/` 定位到 `labelme/<model_id>/<run_id>/` 的直属层。91 上烟火和安全帽的现有验证批次已迁移草稿及跳审结果，并修正相对路径。
+- 组集使用审核目录的相对链接。现场图片链接到 `reviewed/images/`，由审核 JSON 生成的 YOLO 标签放在 `reviewed/yolo/labels/` 供链接。提交与导出按路径和标注结构检查文件。
+- 在 91 使用已有人工审核结果验证烟火 4 对、安全帽 2 对训练链接，并验证草稿、跳审、YOLO 导出及原验证训练集读取。 [山西操作手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi.md)
+
+### 3. 迁移 SCJJ 基础和山西历史审核数据
+
+#### 实现与验证
+
+- 将 SCJJ 场景的基础审核数据迁入 `data/project/scjj/labelme/scjj/legacy-base-review/reviewed/`。按已发布的 RK3588 历史批次，将山西烟火 250 对和安全帽 309 对审核样本迁入 `data/project/shanxi/labelme` 下对应模型的 `reviewed/`。整理按点位保存的图像、LabelMe JSON 和原片引用。
+- 更新三套数据的 `source_manifest.csv`、转换报告以及关联的来源记录，共 8 个文件。逐项核对训练、验证和测试名单的样本顺序、重复采样和图像标签配对。SCJJ 基础审核集共 3273 对，训练容器可以按新默认路径读入。
+- 核对 `data/project/scjj/origin/` 的 16 段原片及 `data/project/shanxi/origin/` 的 11 段原片。旧顶层目录移出 `data/`，剩余历史材料与回退记录归档于 91 的 `runs/legacy-review-migration/20261201/`。 [历史审核数据路径](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md#历史审核数据)
+
+## 2026-11-30
+
+### 1. 按模型阶段整理 vision-pipeline 权重与事件发布
+
+#### 实现与资产迁移
+
+- `weights/train` 的 13 份 PT 描述根据 checkpoint 重建，核对类 ID、输入和 SHA-256。量化目录按数据集与训练目录对应，事件目标从 algorithm 的 `Event.yaml` 取得。事件包生成时校验推理可见类、包版本和载荷摘要，并写同版本的 `unpacked`。历史量化目录中的 PKG 及平台目录松散副本归档为 `weights/backups/pre-workflow-20261130`。
+- 本地与 91 补齐 13 套 TensorRT ONNX、engine 和对应 JSON，EIC7700 补齐 OBB 和分割，RK3588 补齐 6 个缺失任务并重建 COCO 和两类安全帽模型。13 个训练任务在三个量化目录均有对应产物。TensorRT 的 13 个 engine 在 91 的 4090 D 上完成反序列化验证，烟火和安全帽基线再用新版抽帧器回放。47 个历史平台包均解包，并逐文件核对摘要。
+- 增加 LabelMe 审核提交和经过评估的 PT 归档。模拟平台服务改从指定平台和事件目录选取数字版本最高的 PKG，构建 RISC-V 和 ARM64 版本。操作与参数分别维护在山西手册和流程文档，移除旧批量打包、重复的 EIC7700 部署手册及相关过期入口。原 EIC7700 手册的历史实测可从 vision-pipeline 的 `44f5c8a:docs/use.md` 查阅。 [山西操作手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi.md) · [参数手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md)
+
+#### 山西全流程与板端验证
+
+- 91 的 `workflow-shanxi-r05` 批次对烟火采样 150 帧、归档 15 张、挖掘 4 张，对安全帽采样 120 帧、归档 115 张、挖掘 44 张。抽样目视复核并提交 4 张与 2 张。训练 3 轮并在同一划分对照，烟火 mAP50 从 0.1801 到 0.2761，安全帽从 0.9657 到 0.9639。烟火测试划分缺少烟雾真值。三平台转换和四个候选 PKG 校验均完成。
+- 127、79、67 均完成通过模拟服务发任务、加载候选包、确认 ACK 和持续推理。每块板收到 6 次火焰告警、2 次安全帽告警，烟火现场负片段均为 0 次。67 使用其独立 AArch64 加载器。127 的原运行库发生无效释放，启动回溯定位到 SDK 的 `libes_hae` 初始化。随后用板上较新 algorithm 安装的库路径独立复测安全帽，收到 2 次告警。候选包和实测摘要位于 91 的 `runs/project/shanxi/validation/workflow-shanxi-r05`。
+- 79 原生编译独立 RKNN 诊断程序，使用显式 `--config` 载入安全帽候选包并完成单图推理。另为历史 RK3588 垃圾包生成与 Event.yaml 对齐的 `garbage-overflow` 候选和解包结果，位于验证批次的 `catalog-candidates`，完成摘要及类别检查。
+- 91 原 TRT 容器再次出现 NVML 不可用。前期使用独立 GPU 容器验证，确认原容器空闲后重启，恢复 GPU 探测并核对新版烟火 TRT 配置的类别。
+
+### 2. 保留山西工作流图片原名并拆分操作命令
+
+#### 实现与验证
+
+- 难例、LabelMe 和 YOLO 数据集沿用原图文件名和扩展名。现场导出保留归档的相对目录，混合集按现场与历史来源分目录。同名和同标签名冲突以子目录隔离，标签与图片路径对应。EIC7700 样例补齐也沿用原图名。
+- 在 91 用 r05 归档复跑难例挖掘、草稿和提交，按新命名导出现场数据并重建两组混合集。烟火混合集 951 张，安全帽 770 张。核对原图名、SHA-256、Ultralytics 标签路径、标签内容和数据划分。另验证同名、大小写、扩展名冲突、训练列表重采样和样例硬链接。原批次的训练、评估与打包记录保留用于追溯。
+- 山西手册按阶段分别列出烟火和安全帽命令，批次、模型、数据集和板端路径均直接写入命令。用 r05 量化产物校验候选包生成、解包和传输归档，再用 r05 候选包复测板端启动方式。127、79、67 均确认任务下发并收到两类正样本告警。127 的 RISC-V 加载器优先使用实测通过的 algorithm 库目录，67 使用独立 AArch64 加载器。 [山西操作手册](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow_shanxi.md)
+
+### 3. 修复 EIC7700 烟火与玩手机检测框偏大
+
+#### 根因
+
+- 问题出在编译产物归档到事件包的阶段。两个 `1_4` 包中的 `.model` 在 127 上均实际暴露三组 INT8 框和分类张量，共六个输出。包内量化表和运行配置对应三个融合 INT16 输出，源 FP32 ONNX 同样为三头结构。CPU 后处理选中了六输出路径，却按三头量化表读取尺度，导致 DFL 框回归失真，并产生大量置信度集中在 0.5 附近的候选。
+- 用同一批图片对照 PT、FP32 ONNX、旧包及匹配的三头模型。PT 与 ONNX 的框位置一致。保留旧包量化表和配置，仅换成与其匹配的历史 EsAAC 编译产物后，板端大框现象消失。
+
+#### 修复与部署
+
+- `vision-pipeline` 用现有 PT、每个任务 200 张训练校准图和 SDK 202606 重做 EsQuant INT8 量化与 EsAAC 编译，输出三个融合 INT16 tensor。编译脚本要求本轮生成的模型、输出顺序表及编译元数据，按同名元数据核对实际输出形状、顺序和精度。量化目录保存模型、输出顺序和量化表摘要，审计及打包核对摘要，打包同时复核加密载荷。
+- `algorithm` 加载 YOLOv8 时拒绝量化表输出数与模型实际输出数不符的组合。92 服务器按 SDK 202606 交叉编译并安装通过。127 使用隔离加载路径验证两份旧包均报出三对六冲突，两份新包均可推理。
+- 本地和 91 的 `weights/eic7700` 已替换两套量化产物，`weights/eic7700_platform` 已归档烟火 `1_6`、玩手机 `1_5` 和对应解包内容。127 的新包位于 `/home/ubuntu/workspace/test/weights/eic7700_platform`。91 在 `weights/backups/eic7700-localization-20261130` 保留旧资产副本。烟火版本号避开山西 r05 已使用的候选版本 `1_5`。
+
+#### 实测
+
+| 事件目标 | 测试图 | 与 PT 的匹配框数（IoU ≥ 0.5） | 相对 PT 的框面积比中位数 |
+| --- | ---: | ---: | ---: |
+| 火焰 | 72 | 24/83 → 72/83 | 1.57 → 1.00 |
+| 玩手机 | 50 | 15/50 → 47/50 | 3.05 → 0.98 |
+
+- 匹配比较采用同类、置信度 ≥ 0.25。面积比使用修复前后均匹配到同一个 PT 参考框的交集，火焰 58 框，玩手机 43 框，单次配对的最低 IoU 为 0.10。72 张烟火测试图中缺少烟雾真值。
+- 两份新包分别处理 640×384 H.264 回放 30 帧，目标均在全部 30 帧检出。加密包解包及摘要核验通过，COCO 与安全帽量化源包通过新增审计。攀爬旧量化目录的输出顺序表也列出六个独立输出，已由新增审计报出冲突。复测数据、逐帧输出和同图对照保存在 91 的 `runs/eic7700-localization-20261130`。
+
+### 4. 复核其余 EIC7700 模型的定位框
+
+- 在 91 校验烟火和玩手机之外的 25 个 EIC7700 事件包，覆盖 19 个事件，并检查 11 份量化源配置。127 读取 12 个去重后的 `.model` 的实际输出。攀爬量化源和当前下发的 `climb-detection_eic7700_1_4.pkg` 都将六路 INT8 模型与三路融合 INT16 量化表混配。其余模型的张量数量和精度与各自量化表一致。
+- 攀爬在 63 张图上复现。固定置信度 0.25，旧包每张触及 300 框上限，同类框对齐 PT 的 IoU≥0.5 匹配为 35/67，AP50 为 0.191。隔离对照沿用包内配置和量化表，仅换用匹配的三路编译产物后，匹配为 66/67，AP50 为 0.897。两轮共同匹配到的 64 个 PT 框中，面积达到 PT 1.5 倍的从 24 个降到 0 个。带 ABI 校验的测试库能拒绝 `1_4` 并加载对照模型。
+- COCO、垃圾、安全帽两类、SCJJ 五类（安全帽与反光衣）、睡觉、PPE 11 类和姿态人员框均在 127 完成同图 PT 对照。各组同类配对框的面积比中位数为 0.993～1.002。同一模型和量化表的重复事件包按推理设置选代表包复测。对齐时按各侧实际解码尺寸将坐标还原到像素，127 对奇数边长的 JPEG 最多取整一像素。
+- 旋转框和分割模型通过 NPU 输出数量及精度检查，现有 `eic7700Infer` 加载入口返回 `unknown model_type`，定位框比对未覆盖这两类。分类模型输出类别分数。机器可读结果、逐框数据和测试日志见 91 的 `/home/cdky/workspace/gitlab/vision-pipeline/runs/eic7700-other-model-box-audit-20261130`。
+
+### 5. 修复攀爬检测 EIC7700 量化输出混配
+
+- 在 91 使用原始 `climb_detect_cls1_yolov8s_512.pt` 和 200 张训练校准图，按 SDK 202606 重新执行 EsQuant 量化及 EsAAC 编译。新 `.model`、输出顺序和量化表的 SHA-256 写入量化配置。127 确认模型实际输出 `1×65×64×64`、`1×65×32×32`、`1×65×16×16` 三个融合 INT16 张量。
+- 本地和 91 已更新 `weights/eic7700/climb`，发布 `climb-detection_eic7700_1_5.pkg` 及对应解包内容。打包前后均核对量化产物摘要，事件目标按 `Event.yaml` 设为 `climb`。127 测试包位于 `/home/ubuntu/workspace/test/weights/eic7700_platform/climb-detection`，模拟 `server` 在两个版本并存时选中 `1_5`。旧资产副本在 91 的 `weights/backups/eic7700-climb-fix-20261130`。
+- 127 复用了 63 张审计图和 60 个真值。在置信度 0.25 下，与 PT 的 IoU≥0.5 匹配从 35/67 升到 66/67。修复前后共同配对的 64 个框中，面积达到 PT 1.5 倍的从 24 个降到 0 个。AP50 从 0.1907 升到 0.8883。用板上原运行库按包内阈值完成单图推理，H.264 回放 30 帧均检出目标。实测数据与日志在 91 的 `/home/cdky/workspace/gitlab/vision-pipeline/runs/eic7700-climb-fix-20261130`。
+
+## 2026-11-27
+
+### 1. 恢复 TensorRT 抽帧容器的 GPU 访问
+
+#### 定位与修复
+
+- 91 主机能识别 RTX 4090 D，`trt-infer-cdky` 内 NVML 初始化失败，抽帧器在 `cudaSetDevice` 报告找不到 CUDA 设备。服务日志记录了故障前的 systemd 重载，现象符合 NVIDIA 记录的容器 GPU 访问丢失。重启空闲的 TRT 容器后，容器内的 NVML 和 CUDA 设备探测均恢复。 [NVIDIA 故障说明](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/troubleshooting.html#containers-losing-access-to-gpus-with-error-failed-to-initialize-nvml-unknown-error)
+- `vision-pipeline` 将底层抽帧器的具体错误带到终端和 `status.json`，完整输出写入 `run.log`。已同步脚本至 91，并用隔离的 CUDA 不可见进程验证错误提示。
+
+#### 山西原命令验证
+
+- 使用变梁 `01010000827000000.mp4` 的 0 至 1000 秒，每 2 秒采样，保留未触发帧并启用图像去重。批次 `workflow-reference-r01` 完成，共推理 500 帧、图像去重 488 帧、保存 12 对图片与标签，其中 7 帧命中。核对了原片坐标、图像 SHA-256 与 LabelMe 引用。
+
+### 2. 修复 TRT 容器初始化时的只读目录报错
+
+#### 根因与修复
+
+- `docker.sh start` 启动 Compose 服务后以 root 执行 `env.sh`。`/workspace/third_party/TensorRT-10.13.2.6` 是绝对符号链接，容器内的只读挂载点解析至 `/home/cdky/workspace/github/cdky_proj/third_party/x86/TensorRT-10.13.2.6`。原先初始化递归调整用户主目录归属，访问该挂载时逐文件报 `Read-only file system` 并中止。
+- `configure_shell` 仅对新写入的 `.trt_env.bash` 和本次追加配置的 `.bashrc` 设置归属。
+
+#### 91 验证
+
+- 在隔离 Compose 容器中复现同路径类型的报错，修复后 `start` 和重复 `init` 均成功。核对了 Shell 配置的归属、SDK 只读挂载及构建和输出目录可写。
+- 同步正式脚本后执行 `docker.sh start`，`trt-infer-cdky` 初始化成功。核对了 TensorRT 只读挂载、头文件可读和 GPU 可见性。
+
+### 3. 分阶段优化抽帧与难例去重
+
+#### 抽帧与原片索引
+
+- `vision-pipeline` 的 TRT 抽帧器为每次实际推理采样输出记录。Python 默认使用 `coverage` 策略，分别保存目标区域、局部变化和稳定背景代表。弱混淆框留在 `samples.jsonl` 中，图片和同名标签继续实时保存至批次点位目录。
+- 难例挖掘在证据排序后按点位及证据区域去重。新版批次可先读取完整索引，再用原始帧号和媒体时间补取候选图片。程序沿用原文件名并独立保存入选图片与标签，同时兼容旧批次的归档清单。
+
+#### 91 隔离验证
+
+- 在 `trt-infer-cdky` 容器编译抽帧器，并用隔离目录跑完巨创两段可解码录像。每 2 秒采样，累计 6,870 个索引和 627 对保存文件，其中稳定背景 46 张，26 张烟火触发帧中保留 22 张。
+- 同一 300 秒录像中，整图去重和新版分别保留 2 张及 5 张烟火触发帧，总保存数分别为 7 张及 14 张。使用同帧检测阈值对照，验证原片第 123250 帧补取后与直接归档的 JPEG 哈希一致，且能进入 LabelMe 草稿流程。
+- 巨创烟火挖掘从 402 张具备证据的帧中选出 12 张，其中补取 4 张。改为按原片顺序读取和回取后，校验排序清单、图片哈希和汇总统计均一致。
+- 安全帽新版短片验证索引 60 帧、抽帧保存 44 张，挖掘输出 8 张并从原片补取 1 张。使用旧归档另验证白、蓝和黑色安全帽线索。
+
+#### 91 全流程验证
+
+- 将新版代码和山西操作文档同步到 91 正式工作树，重编译 TRT 抽帧器。批次 `workflow-shanxi-r02` 的烟火和安全帽分别采样 150 帧和 60 帧，保存 15 张和 45 张，分别审核并导出 4 张和 8 张难例。安全帽有 1 张从原片补取。
+- 两个模型均完成 10 轮训练、基线对照及使用 128 张训练图的 RK3588 INT8 校准。候选 `fire_detection_rk3588_1_4.pkg`、`hardhat_detection_rk3588_1_7.pkg` 均通过解包、类别映射和 SHA-256 校验。已发布的四个 PKG 哈希均与验证前一致。
+- 烟火和安全帽的 mAP50 分别由 0.7041 降至 0.6823、由 0.9666 降至 0.9638。烟火测试划分无烟雾真值。本次验证产物保留在 91 的 `data/project/shanxi`、`data/dataset`、`runs/project/shanxi` 对应批次下，汇总为 `data/.shanxi-r02-validation-25LLNH/verification.json`。
+
+#### 难例挖掘使用抽帧归档
+
+- 马韩录像回取时，按帧号跳转读出的时间比抽帧索引提前 920 毫秒。按媒体时间取帧的图像哈希与抽帧记录一致，定位到回取寻位差异。
+- 根据流程要求，`vision-pipeline` 的难例挖掘改为从抽帧批次的 `manifest.jsonl` 和归档图片读取候选。教师索引继续提供同帧预测，挖掘结果沿用原文件名并生成配套 LabelMe JSON。已同步 91。
+- 使用山西全点位烟火批次 `workflow-shanxi-r02` 执行原命令，从 2,326 张归档图片挖掘出 357 张难例，逐个核对了图片哈希和标签引用。
+
+#### 难例挖掘进度条
+
+- 交互终端原位显示读取归档、证据排序、特征提取、去重和写入五个阶段的进度和图片处理速度。完成后批次内保留 `run.log`，失败或中断保留批次同级日志。
+- 同步 91 后使用容器交互终端验证。山西烟火批次的 2,326 张输入、566 个候选、209 个去重项及 357 张入选图片均与原清单一致。
+
+### 4. 优化安全帽抽帧及难例质量
+
+#### 根因与调整
+
+- 山西安全帽 `workflow-shanxi-r02` 有 11,659 张抽帧归档和 4,190 张入选候选，其中 3,412 张仅由近阈值置信度入选。通用抽帧策略还会保留高分服装框和与头部无关的局部变化。原去重要求固定框重叠并比较整幅画面，巨创同一构件反复触发并占据大量候选。抽检还发现宽头部区域将头发、衣物和反光误当作帽色。
+- `vision-pipeline` 为 `hardhat-detection` 的 `coverage` 增加头部关联、短时外观归并和稀疏背景取样，为重复离头框保留佐证图。安全帽挖掘使用定向帽色、类别冲突、静态离头框和同帧参考误差。相似证据按时间或固定位置合并。代表性高分帽色样本可通过 `--hardhat-include-color-coverage` 收录。 [安全帽几何匹配](https://ascelibrary.org/doi/10.1061/%28ASCE%29CO.1943-7862.0000974) · [目标检测误差分析](https://arxiv.org/abs/2008.08115)
+
+#### 91 验证与同步
+
+- 使用同一 TRT 模型对照山西 4 个时间窗。480 次推理的时间、帧号及预测一致，抽帧归档由 365 张降至 284 张。使用相同的 11,659 张安全帽归档复跑，入选候选由 4,190 张降至 415 张。巨创黄色构件所在时段由 52 张候选降至 5 张。抽检确认新版保留了黄色构件、蓝白安全帽弱检及类别冲突的代表。
+- 用文件访问跟踪确认挖掘只打开归档图片。复跑烟火原批次，357 张入选记录的帧坐标、图像摘要和入选理由一致。正式同步后的双 worker 测试处理 8 段录像，共记录 32 帧，保存 25 对图片和标签。验证结果保存在 91 的 `data/.hardhat-quality-AGh8R8/verification.json`。
+
+## 2026-11-26
+
+### 1. 抽帧文件按原视频坐标命名
+
+- 文件名采用 `源文件名主体__t媒体毫秒__f原始帧号`，源视频扩展名和写入时刻从命名中移除。JPEG 和 LabelMe 标签共用主体。同点位下源文件主体相同且扩展名不同的输入放入独立子目录。抽帧器直接重跑到同一目录遇到冲突时停止写入。
+- 在 91 重编译抽帧器，使用山西变梁 `01010000827000000.mp4` 验证。对比 `395–401` 秒和 `401–407` 秒两个时间窗与 `395–407` 秒单次抽取，24 帧的文件名、媒体时间、原始帧号和图片 SHA-256 均一致。第二段首帧为 `01010000827000000__t0000401000__f0000010025.jpg`。
+
+### 2. 抽帧结果按点位和视频归档
+
+#### 批次目录
+
+- `vision-pipeline` 将本地视频抽帧产物写入批次内 `images/<点位>/<视频文件名主体>/` 和 `labels/<点位>/<视频文件名主体>/`。点位路径相对于 `origin`，适用于全目录、单点位和单视频。遇到同名输入时用编号区分子目录，清单保留原视频路径和扩展名。
+
+#### 编译与验证
+
+- 在 91 的 `trt-infer-cdky` 容器编译并更新抽帧器，验证全目录串行、两 worker 并行、单点位和 TensorRT 直接入口。核对同名输入、LabelMe 相对路径及难例挖掘读取。在部署后从变梁原片的 395 至 397 秒抽取 4 对图片和标签，首帧位于 `images/bianliang/01010000827000000/01010000827000000__t0000395000__f0000009875.jpg`。
+
+### 3. 同一点位集中保存抽帧结果
+
+#### 目录与命名
+
+- `vision-pipeline` 的新批次按 `images/<点位>/` 和 `labels/<点位>/` 保存该点位的各段视频抽帧。帧文件名保留源视频名主体、原片时间戳和帧号。同点位发生源文件名主体冲突时，在时间戳前加编号。`manifest.jsonl` 保存实际产物路径和带扩展名的原视频路径。
+
+#### 编译与验证
+
+- 在 91 服务器编译并更新 TensorRT 抽帧器。串行、并行及 TensorRT 直接入口的输出路径一致。变梁同一原片两个时间窗的 8 对图片与标签的文件名和图片哈希与一次抽取一致。部署后用变梁点位的三段原视频验证，6 对图片与标签分别写入 `images/bianliang/` 和 `labels/bianliang/`，LabelMe 引用及难例挖掘读取通过。
+
+### 4. 难例挖掘支持事件专项策略
+
+#### 统一入口与专项方法
+
+- `vision-pipeline` 将通用证据、候选筛选和事件策略拆分，统一由 `scripts.hard_example_mining.mine_candidates` 调用。通过 `--profile` 组合通用与专项规则，通过 `--event-only` 选择专项证据。新事件策略在 `strategies` 中实现和注册。
+- 安全帽策略可按指定颜色筛查帽框、未戴帽框和人员头部候选。烟火策略筛查高亮低饱和区域、同源重复的相似检测区域及与易混淆框的重叠。摘要记录每种理由和颜色覆盖的入选帧数。
+
+#### 91 部署与已有数据验证
+
+- 使用山西 `workflow-reference-r01` 已抽取的数据完成对照。通用策略及默认安全帽策略各取 60 张时，入选清单与拆分前一致。专项安全帽从 1,303 张筛出 60 张，蓝色线索覆盖 39 张，白色线索覆盖 34 张。专项烟火从 606 张筛出 33 张，固定相似区域线索覆盖 26 张，易混淆框重叠覆盖 10 张，高亮线索覆盖 3 张。每帧可包含多条线索。
+- 两个模型的专项结果保存至 `data/project/shanxi/hard_negative_mining/<model>/event-mining-20261126-r01`。已验证图像哈希、原图软链接和 LabelMe 草稿，候选保留待人工复核状态。
+
+### 5. 难例图片保留原名并独立保存
+
+#### 文件名与存储
+
+- `vision-pipeline` 的难例批次复制入选图片，沿用抽帧的文件名和点位路径，写入配对的同名 JSON。发生路径冲突时使用独立子目录。复制完成后核对 SHA-256，并在清单中记录来源和哈希。
+- LabelMe 草稿批次沿用难例路径，引用对应的难例图片。合并已审批次时，训练导出按图片哈希生成训练文件名，避免同名样本覆盖。
+
+#### 91 验证
+
+- 使用既有山西抽帧数据生成 `event-mining-20261126-r02`。烟火 33 张、安全帽 60 张均为独立图片文件，原名、点位路径、图片哈希和配套标签核对通过，入选帧与上一批一致。
+- 验证了同名路径冲突、历史哈希命名批次读取、嵌套目录的 LabelMe 引用和标注复用，以及同名样本的训练集导出。
+
+### 6. 按证据挖掘难例并支持黑色安全帽
+
+#### 通用筛选与专项策略
+
+- `vision-pipeline` 移除候选总数、单源数量、固定时间间隔和对照帧配额参数。通用策略按同帧人工复核误差、教师分歧及近工作阈值的预测记录候选理由，标记背景误检、重复检测、类别混淆、定位误差、联合误差及漏检。
+- 按证据来源和分数排定审核优先级。默认 `roi` 模式先查 SHA-256，再比较同一源的画面、检测框及证据区域。只合并证据一致的相似帧，保留各具证据的样本。摘要记录候选、去重和入选数量。
+- 安全帽策略增加 `black`。在帽框中按亮度和饱和度筛查黑色，从人员头部或未戴帽框推测时还检查中心与两侧的明暗差。火焰、烟雾与其他事件继续通过同一策略接口扩展。
+
+#### 山西数据验证与部署
+
+- 在已有 `workflow-reference-r01` 抽帧数据上验证，606 张烟火图得到 54 张通用近阈值候选和 49 张烟火专项候选。1,303 张安全帽图得到 228 张蓝白黑相关候选，其中 36 张含黑色线索。单独选择黑色的批次同样得到 36 张。
+- 构造样例覆盖了六类参考误差、工作阈值两侧的候选、证据相同或不同的相似帧、无数量上限以及空批次。实测烟火专项与黑帽专项可生成 LabelMe 草稿。
+- 正式版本已同步至 91，烟火与蓝白黑安全帽结果分别保存在模型下的 `evidence-mining-20261126-r01`。核对了清单、原名、独立图片、SHA-256 和配对标签。
+
+### 7. LabelMe 预标注格式与批量类别改名
+
+#### 标签格式与交付
+
+- TRT 抽帧与通用草稿使用 LabelMe `5.0.0` 格式。预标注在图像和检测框中记录 `prelabel=true`，检测框写入 `mask: null` 与置信度及模型说明，图片使用可解析的相对路径。
+- `prepare_labelme` 接受已完成的抽帧和难例批次，保留 PT 预标注和空草稿。重复传入 `--rename-class 旧类名=新类名` 可同时改名，保留原始类别说明。标签复用由 `--reuse-labels` 显式指定，训练集导出由提交的批次清单决定。
+
+#### 91 构建与验证
+
+- 重编译并部署 TensorRT 抽帧器。以变梁原片 395 至 407 秒的 24 帧验证版本、相对路径、预标注字段、同时改名、空草稿、标签复用与训练集导出。使用现有烟火 PT 在两张图上生成 12 个框，核对模型名和改名说明。
+
+## 2026-11-25
+
+### 1. 现场数据驱动的模型优化流程标准化
+
+#### 工程与数据结构
+
+- `vision-pipeline` 使用 `data/project/<project>/origin/<点位>` 归档 NVR 原始数据。抽帧、难例挖掘和 LabelMe 复核按项目、模型、批次隔离。只有抽帧阶段写入图片实体，后续阶段以相对软链接使用原图。草稿和复核标注各写独立 JSON，只导出确认已复核的样本。
+- 新增 `scripts/project` 的抽帧、难例挖掘、复核交接、数据导出、历史样本混合、权重对照和版本化打包入口。TensorRT 抽帧器新增类别阈值、数量规则和帧级清单。按源视频或显式场景组划分，混合时校验跨划分图片哈希。训练支持显式随机种子，EIC7700 量化与编译入口支持从软链接数据集发现图片。
+- 统一操作说明位于 [从原始视频到板端事件包](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md)。移除旧的 `pipeline_from_data_to_model.md`、`pt_to_eic7700_deployment.md`，更新 README 与 EIC7700 说明入口。
+
+#### 山西单视频验证
+
+- 在 91 使用 `maohan/01010002353000000.mp4`、SCJJ ep86 TensorRT FP16 和单视频前 60 个采样点验证。60 张有效抽帧中筛出 42 张候选。复用与来源帧及图像 SHA-256 完全相同的 7 份历史人工复核标注，35 份仍待审。逐项核对了抽帧、挖掘、复核、导出和混合的清单、图像、标签及链接。
+- 现场样本只进训练，和 64 张旧训练图组成 71 张训练图，使用独立的 32 张旧验证图。从 SCJJ ep86 微调一轮，mAP50 为 94.8900% → 94.9343%，mAP50–95 为 76.4460% → 76.3643%。本次指标用于验证对照流程，现场泛化需用独立来源评估。
+- 在训练容器用 RKNN Toolkit2 2.3.2 和 32 张训练组图片生成 RK3588 INT8，`load_rknn=0`。加密候选 `hardhat_detection_rk3588_1_7.pkg` 的 SHA-256 为 `a082ed9f5b0c69d22b4ac2e9d737785fe3c4cc467fef621a58aa29fbba9b48ce`，验包通过。91 产物和报告在 `runs/project/shanxi/hardhat-detection/workflow-20261125.2aLorx/`。EIC7700 和 TensorRT 使用既有量化产物验证打包接口。RK3588 候选待现场和板端验收。
+
+### 2. 模型优化脚本按阶段整理
+
+#### 目录与入口
+
+- `vision-pipeline/scripts` 按 `data_extraction`、`hard_example_mining`、`annotation`、`dataset`、`training`、`evaluation`、`packaging` 分组。跨阶段输入输出和检测框工具放在 `common`。量化、编译和平台推理继续使用 `platforms/<平台>` 下原有入口。
+- `scripts/training` 只保留 `train_yolov8.py`。`prepare_dataset.py` 仍由训练和 EIC7700 流程调用，`labelme_to_coco.py` 提供标注转换能力，两者移至 `scripts/dataset`。修改了所有工作入口和指南中的命令与引用。
+- 山西 11 个专项脚本覆盖补采、筛选、混合配比和专项选模，已从工作目录清理。时段补采、训练清单加权、固定置信度下的误报与蓝白帽对照归入通用阶段。独立 PT 预标注脚本并入 `annotation/prepare_labelme.py`，复核图仍使用软链接。旧 `scripts/project` 目录已清理。早期记录中的专项脚本名保留用于追溯当时的实验。
+
+#### 91 回归验证
+
+- 同步新目录，重新编译 TensorRT 抽帧器。从原山西视频 15 至 24 秒抽出 9 帧，核对时间戳、原始帧号和图片哈希与先前整段抽帧一致。难例和 PT 预标注生成 9 份链接草稿，复用 3 份同帧人工复核标注。
+- 一轮训练验证 11 张唯一训练图对应 15 个训练条目，另用 8 张独立历史图验证。在 32 张历史验证图上完成 0.45、0.55 两档固定阈值比较，旧山西验证清单的已核对蓝白帽标签也可直接评估。
+- 用既有 RKNN 验证新打包入口生成 `1_7` 候选并通过解密和清单校验。回归记录放在 91 的 `runs/project/shanxi/hardhat-detection/workflow-20261125.2aLorx/layout-verification/`。
+
+### 3. 通用抽帧参数、批量并行与数据回归
+
+#### 流程与可追溯性
+
+- `vision-pipeline` 的[模型优化指南](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md)统一采用逐项注释的 Bash 参数模板，提供山西烟火和安全帽的类表、输入尺寸、评估类和事件映射。烟火只用 `fire,smoke` 判断命中，保留 `other` 框用于难例挖掘与草稿标注。
+- TensorRT 抽帧按本地视频文件并行，默认根据 CUDA 可用显存、CPU、内存与文件数选 worker。逐源推理和候选上限支持并行。源级进度、命中、去重以及配置和模型哈希随运行归档。单源失败时保留诊断日志，批次产物在完成后统一写入。
+- 难例工具增加易混淆类和分层对照。LabelMe 交接可按源、时间、帧号、尺寸和图像哈希复用已审标注；导出增加点位分组和类别覆盖统计，混合保留已知来源。训练校验类别顺序，PT 对照可指定必测类。各阶段增加日志，候选包报告记录量化文件与运行时配置哈希。
+
+#### 91 回归验证
+
+- 山西同点位两段原视频各采样 8 帧，自动使用 2 个 TRT worker。并行与串行的 16 帧来源、时间、帧号及图像哈希一致；该次短测分别用时 3.03 秒与 5.65 秒。火焰时段记录 10 次命中，损坏视频失败并保留日志。
+- 两段内容相同的并行输入验证整批去重，8 帧去重后保留 4 帧。全图和 ROI 感知去重保留了不同画面，合并了哈希不同的相似画面。模拟 RTSP 无响应时按配置超时退出，日志中的凭据已脱敏。用现有烟火 PT 在独立目录导出 ONNX、重建 TensorRT FP16 engine，并成功抽帧。
+- 烟火共筛出 51 份待审草稿，含模型的 `other` 线索。现有 `fire_shanxi` 的 244 张测试图中，`fire` 有 95 个真值框、`smoke` 为 0，`--require-classes fire,smoke` 在加载权重前退出。本轮烟火验证至抽帧、候选、复核草稿和评估覆盖检查。
+- 安全帽从 9 帧复用 3 份人工标注，6 份待审。3 张现场训练图与 64 张历史训练图混合，32 张独立历史图用于验证。一次训练的 mAP50 为 94.89% → 86.42%，仅用于链路回归。RKNN 使用 32 张训练图完成 INT8 量化，候选 `hardhat_detection_rk3588_1_7.pkg` 已解密验包，SHA-256 为 `a38df91adb4e67ca1cb48412d49ee6851fb89a134d723e7c975a26633c24a92c`。日志和候选在 `runs/project/shanxi/workflow-20261125-batch.Lm2Whj/`，待正式现场和板端验收后再晋级。
+
+### 4. 模型优化指南命令格式
+
+- [模型优化指南](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md)使用带占位符的独立续行命令，各参数按命令顺序说明。抽帧、标注、训练、量化和打包均显式填写路径和参数，适用于不同检测任务。
+
+### 5. 抽帧逐帧保存与中断清理
+
+- `vision-pipeline` 从启动时创建最终批次目录。通过校验和去重的图片与标签逐帧提交，清单和命中记录即时写入。`status.json` 记录运行、完成、中断或失败，难例挖掘仍从完整批次读取。跨源去重按提交顺序决定保留样本。
+- Python 统一处理终端的 `Ctrl+C`，并核对 PID 与启动时间后清理本批次的容器进程。进程超过退出时限时执行强制清理。宿主机的 Docker 客户端退出后，仍会核对容器内进程。已提交的图、标签、清单和日志保留在批次目录。
+- 91 回归中，双 worker 运行时可读到最终目录的数据，中断后保留 6 张、进程无残留、退出码为 `130`。强制清理、Docker 客户端异常退出和本地进程退出均通过。火焰短片完整执行保留 24 帧、命中 10 次。跨源去重验收为采样 8 帧、保留 4 帧。
+
+### 6. 并行抽帧终端进度条
+
+- `vision-pipeline` 在交互终端为每个抽帧 worker 原位刷新进度条、已保存图片数和处理 FPS。媒体时长和采样上限用于计算进度，FPS 按实际解码帧数与处理耗时统计。详细进度和命中写入 `run.log`。
+- 在 91 重新编译 TensorRT 抽帧器并通过终端验证。两段山西视频各保存 64 张，两个 worker 分别显示 100% 和各自的 FPS。交互式中断退出码为 130，保留已提交的数据，进程无残留。重定向输出时，火焰片段的 24 张图片和 10 条命中日志均完整保留。
+
+## 2026-11-24
+
+### 1. SCJJ 蓝白帽训练数据融合可行性核查
+
+#### 类别与数据分布
+
+- 复核 91 服务器两套数据的 `dataset.yaml` 与 `labels/train`。`hardhat` 的 `0: hat` 可转换为 SCJJ 的 `1: hardhat`，`1: person` 表示未戴帽头部，应转换为 SCJJ 的 `3: no_hardhat`。SCJJ 的 `0: person`、`2: vest` 和 `4: no_vest` 由补充样本按现有规则补标。补标时同时复核旧头部框的区域和佩戴状态。
+- `hardhat/train` 的 6,075 张图有 7,158 个戴帽框和 88,218 个未戴帽头部框。`scjj/train` 的 2,588 张图有 3,546 个戴帽框和 2,303 个未戴帽头部框。按图像等比缩放到 640 输入后统计，戴帽框短边中位数分别为 54.3 和 13.5 像素。旧集的蓝白帽样本需要按现场的目标尺寸和视角筛选，避免大框和未戴帽样本大量占用训练样本。
+- 按图像 SHA-256 核对，`hardhat/train` 与 `hardhat/val` 有 12 个相同的图像内容哈希，`hardhat/train` 与 `scjj/val` 的完全相同内容交集为 0。新划分应先排除重复和近重复图片，现场视频按摄像头、片段和人员轨迹分组。
+
+#### 1. 冻结基线并复现问题
+
+- 以 91 的 SCJJ `ep86` 五类 PT 为训练和评估基线，复核的 SHA-256 前缀为 `e1a5e7bc`。核对线上任务实际加载的 `.pkg`、模型 SHA-256、输入尺寸、任务阈值和事件配置。EIC7700 的 SCJJ `1_8` 可以作为已知板端对照。
+- 从蓝白帽误报片段、同机位正常戴帽视频和真实未戴帽视频提取原始帧，并保留整段视频和时间戳。用同样的帧比较 PT 和板端检测框，再与 `media_agent` 告警对齐。记录无戴帽框、出现未戴帽框以及事件触发三种现象。若 PT 可正确识别而板端出现差异，先检查 RGB/BGR、等比缩放和补边、量化前后置信度、类别映射和任务阈值。
+
+#### 2. 选样与划分
+
+- 保留原 SCJJ 2,588 张训练图。首轮可从 `hardhat/train` 和现场训练组补充约 300–500 张经复核的去重图片，具体数量按可获得样本的多样性确定。优先选两种颜色的远景小框、白帽反光和浅色背景、蓝帽暗光和深色背景、侧背面、遮挡与压缩模糊。保留其他颜色、真实未戴帽、普通帽子和同一帧佩戴状态不同的样本。
+- 对每个可辨认的戴帽实例记录 `blue`、`white`、`other` 或 `unknown`，同时记录来源、摄像头、片段、时间戳、轨迹以及 640 输入上的框短边。优先覆盖 `<16 px` 和 `16–32 px`，并按现场实际框尺寸分布补齐。帽色作为清单和评估属性，YOLO 训练使用五类佩戴状态标签。
+- 先按来源去掉同图与近重复图，再按摄像头和完整片段或人员轨迹分组切分。涉及同一轨迹的帧放到同一集合。单独留出蓝白帽现场验证组和最终测试组，原 SCJJ 的 685 张验证图用于回归。统计每种颜色的独立轨迹数和各条件覆盖。
+
+#### 3. 对齐五类标注与生成训练数据
+
+- 导入前读取两套 `dataset.yaml`，抽查标注框并比对 PT 的 `names`。91 实际旧集使用 `0: hat` 和 `1: person`，当前 SCJJ PT 使用 `0: person, 1: hardhat, 2: vest, 3: no_hardhat, 4: no_vest`。用语义映射生成 LabelMe 初稿，旧戴帽框进入 `hardhat`，旧未戴帽头部框进入 `no_hardhat`。加载其他版本时，按其实际 YAML 和抽查结果建立映射。
+- 复用 `scripts/annotation/prepare_labelme.py` 的 `--prelabel-weights` 辅助预标注整人和反光衣状态。以人工复核为准，重画与 SCJJ 口径不一致的框、补漏框并去掉冲突框。同一可辨认头部在 `hardhat` 与 `no_hardhat` 中选一个状态，完全不可辨认的头部需标记为无法核验并从该状态的指标中排除。`person` 画整人，`no_vest` 画符合现有规则的可见上身。
+- 使用 `scripts/dataset/labelme_to_coco.py` 分别转换各已划分组，指定五类顺序和 `--val-ratio 0 --test-ratio 0 --image-mode symlink`。将每组生成的图片和 YOLO 标签放入 `data/dataset/scjj_blue_white_v1/images/{train,val,test}` 及对应的 `labels/{train,val,test}`。保留来源清单、每组样本计数和文件哈希。
+- 单独建立 `registry.yaml`，`managed_root` 设为 `/workspace/data/dataset`，任务 `scjj_blue_white_v1` 的 `names` 采用上述五类顺序，`sources` 为三组明确的 `split/images/labels`。在训练容器执行独立校验，确认 `stats.json` 里缺标签、坏行、坏类别和坏框均为 0。验证集和测试集按复核好的目录生成。
+
+```bash
+cd /workspace
+trial_data=/workspace/data/dataset/scjj_blue_white_v1
+python3 scripts/dataset/prepare_dataset.py \
+  --registry "$trial_data/registry.yaml" --task scjj_blue_white_v1 \
+  --strict --no-test-from-val
+```
+
+#### 4. 对照微调
+
+- 保留原始 `ep86` 为基线。A 组用原 SCJJ 训练列表，B 组用融合训练列表。两组共用融合任务下的验证列表，训练期间按共同的验证口径选候选权重。将融合 `dataset.yaml` 复制为 `control.yaml`，把其中的 `train` 改为 `/workspace/data/dataset/scjj/train.txt` 即可作为 A 组入口。
+- 在 91 的 `cdkyvison-cdky` 容器内，以同一 PT 初始化两组训练，使用 640、batch 16、AdamW、学习率 `0.0002` 和 3 轮 warmup 作为首轮参数。以下以融合组 40 轮为参考，按两组训练图片数使 batch 数近似一致。记录随机种子、实际训练步数、参数、权重哈希和各色验证指标。
+
+```bash
+cd /workspace
+trial_data=/workspace/data/dataset/scjj_blue_white_v1
+scjj_pt=/workspace/weights/train/scjj/scjj_detect_cls5_yolov8s_ep86_p09559_map5009675_map509507598_20260902_190437_640.pt
+set -e
+test -s "$trial_data/control.yaml"
+test -s "$trial_data/dataset.yaml"
+control_batches=$(( ($(wc -l < /workspace/data/dataset/scjj/train.txt) + 15) / 16 ))
+fusion_batches=$(( ($(wc -l < "$trial_data/train.txt") + 15) / 16 ))
+control_epochs=$(( (40 * fusion_batches + control_batches - 1) / control_batches ))
+for trial in control fusion; do
+  data_yaml="$trial_data/dataset.yaml"
+  epochs=40
+  if [[ "$trial" == control ]]; then
+    data_yaml="$trial_data/control.yaml"
+    epochs="$control_epochs"
+  fi
+  python3 scripts/training/train_yolov8.py \
+    --task scjj --data "$data_yaml" --model "$scjj_pt" \
+    --imgsz 640 --batch 16 --epochs "$epochs" --workers 8 --device 0 \
+    --optimizer AdamW --lr0 0.0002 --warmup-epochs 3 \
+    --project /workspace/runs/train/scjj_blue_white_v1 --name "$trial" --no-export
+done
+```
+
+#### 5. PT 验收与模型选择
+
+- 对原始 PT、A 组和 B 组用相同原图导出预测，使用 `YOLO.predict(imgsz=640, rect=False, conf=0.001, iou=0.45, max_det=300)` 固定方形预处理和低置信度候选。工作点评估先用置信度 0.55 和 IoU ≥ 0.5 进行同类一对一匹配。部署阈值若需调整，在验证组确定后再用于独立测试组。
+- 分别统计蓝帽、白帽的戴帽框召回及同头部的未戴帽误判。视频按人工标注的人员轨迹统计戴帽误报率和真未戴帽事件召回率，分母是可判定且进入任务 ROI、达到判定时长的轨迹。模型选择优先比较同等未戴帽事件召回下的蓝白帽误报。原 SCJJ 验证集复测五类 AP、召回与精确率，尤其关注 `person`、`vest` 和 `no_vest`。
+- 同时记录每种颜色的样本数与误报数。用验证组的漏报和误报定位仍需补充的尺寸、光照或遮挡条件。冻结候选模型和阈值后执行独立测试与原类别回归，按预先明确的告警和回归指标决定是否进入量化。
+
+#### 6. 量化与板端验收
+
+- 候选 PT 通过评估后，将其放在 `weights/train/scjj_blue_white_v1/scjj_blue_white_v1_detect_cls5_yolov8s_640.pt`，该候选任务目录只放选中的一个 PT。从训练子集按色彩、光照和尺寸选约 200 张校准图，放在候选数据集的 `images/calib`，核对每张图的来源和列表内容。校准数量按实际准备的图片数传入。
+- 在 91 宿主机用 EsQuant 和 EsAAC 生成 RGB 640 模型，采用 INT8 主体、三路 INT16 检测输出。命令以 200 张校准图为例，产物位于 `weights/eic7700/scjj_blue_white_v1`。
+
+```bash
+cd /home/cdky/workspace/gitlab/vision-pipeline
+bash platforms/eic7700/quantize/run_all.sh \
+  --task scjj_blue_white_v1 --imgsz 640 --calib-splits calib \
+  --calib-count 200 --analysis-count 20 --quantized-dtype int8 \
+  --output-dtype int16 --input-format RGB --conf-thresh 0.55 \
+  --iou-thresh 0.45 --topk 100 --no-simulate
+```
+
+- 复制 `configs/eic7700_pipeline.json` 到 `output/scjj_blue_white_v1/manifest.json`。在副本中复制 `models.scjj` 为 `models.scjj_blue_white_v1`，把 `hardhat-detection` 和 `vest-detection` 交给该候选任务，并将副本里的 `models.scjj.events` 设为 `[]`。打包时验证 `num_class=5`、全量类别 ID、输出布局和 `.pkg` 哈希。包版本号按发布记录分配，以下用 `1_9` 举例。
+
+```bash
+python3 scripts/eic7700/package.py \
+  --manifest output/scjj_blue_white_v1/manifest.json \
+  --event-config server/config/Event.yaml --model-task scjj_blue_white_v1 \
+  --event hardhat-detection --event vest-detection --package-version 1_9 \
+  --platform-root output/scjj_blue_white_v1/eic7700_platform
+```
+
+- 在 127 板先用 `eic7700_stream_infer_test` 在相同原图上对比新旧包，并用生产库验证 DSP DetectionOut。随后用平台任务明确指定板端候选 `.pkg`，保持对照任务的 ROI、事件阈值和视频一致，记录蓝帽和白帽误报、真未戴帽召回、反光衣回归、延迟与多路吞吐。若使用 79 板，则用同一候选 PT 和训练子集校准图生成 RKNN，按各自生产运行时执行相同的验收。灰度时记录新旧包和任务映射，保留原包作为回滚版本。
+
+#### 准备验证
+
+- 在 91 用临时目录验证三组标签生成和严格检查，确认五类顺序及划分数量。用已导出的 SCJJ ONNX 验证独立候选任务的 EsQuant 配置能从 `images/calib` 取图并生成 RGB 640 五类运行配置。候选 manifest 的两条事件路由通过现有打包函数校验。融合训练收益和板端告警结果待实际蓝白帽样本完成复核后验证。
+
+### 2. 山西现场视频安全帽与烟火预标注抽帧
+
+#### 输入与模型
+
+- 在 91 的 `/home/cdky/workspace/gitlab/vision-pipeline` 处理更正后的 `data/shanxi/origin`。按 SHA-256 核对共 11 个独立视频，`bianliang` 3 段、`juchuang` 2 段、`maohan` 6 段，视频流时长约 26.56 小时。
+- 在训练容器从已发布的 SCJJ `ep86` PT 导出静态 batch 1、opset 12 ONNX，在 TensorRT 10.13.2.6 容器构建 FP16 引擎。ONNX、引擎和配置位于 `weights/trt/scjj`，输入为 `[1,3,640,640]`，输出为 `[1,9,8400]`。SCJJ ONNX、SCJJ 引擎和既有 `weights/trt/fire` FP16 引擎的 SHA-256 前缀分别为 `a3686aec`、`fc0b748f`、`3e685c0e`。
+
+#### 运行与结果
+
+- 两个任务共享每段视频的解码，分别进行媒体时间采样，复用 `trt_frame_extractor` 的推理、触发判断及 LabelMe 输出逻辑。对 720p 和 1080p 样本作对照，抽帧图片与对应的标注内容均与单独运行原工具一致。对 `bianliang` 的三段长视频采用经过同口径验证的第二次运行结果。
+- 安全帽使用 `person,hardhat,no_hardhat`，合计至少 2 框，每 1 秒采样。烟火使用 `fire,smoke`，合计至少 1 框，每 2 秒采样。两者置信度均为 0.45，均保存原分辨率 JPEG 和同名 LabelMe JSON。
+
+| 点位 | 安全帽图片与标注对数 | 烟火图片与标注对数 |
+| --- | ---: | ---: |
+| bianliang | 350 | 285 |
+| juchuang | 4,753 | 0 |
+| maohan | 13,015 | 3 |
+| 合计 | 18,118 | 288 |
+
+- 安全帽共推理 95,599 帧，结果位于 `data/shanxi/frame_extractor`。烟火共推理 47,804 帧，结果位于 `data/shanxi/frame_extractor_fire`。烟火预标注包含 290 个 `fire` 框，`smoke` 命中为 0。
+- 11 段共解码 2,389,517 帧，各段计数与 `ffprobe` 读取的视频包数逐段一致。逐一核对图片与 JSON 配对、相对路径、分辨率、触发类别、置信度和矩形框。两套结果按 `<点位>/{images,labels}` 发布，逐段统计、输入哈希和模型配置保存在各输出根目录的 `source_manifest.json`。运行及验证日志位于 91 的 `output/shanxi-frame-extract-20261124.aMzPLS`。
+
+#### 蓝白帽候选筛选核查
+
+- 91 上的 18,118 张安全帽抽帧图中，1,045 张出现 `no_hardhat`，1,427 张出现人员框且整帧无 `hardhat`，两组存在重叠。23,952 个 `hardhat` 预标注框中，19,857 个（82.9%）换算到 640 输入后短边小于 16 像素，3,134 个框的置信度在 `[0.45, 0.55)`。
+- 以原图的戴帽框上部、未戴帽头部及未匹配到帽框的人员头部区域做 HSV 粗排，按点位及时间间隔抽查 99 个候选。可见 `juchuang`、`maohan` 的蓝帽和 `juchuang` 的白帽被预标为 `no_hardhat`。候选也包含蓝色工服、浅色地面和弧光，颜色得分用于安排复核顺序，最终佩戴状态和帽色由人工确认。
+- 先复核 `no_hardhat` 及同一头部前后帧状态不一致的样本，再补未匹配帽框的人员和低分蓝白帽。按点位、源片段、轨迹和头部尺度控制重复，保留全图进行 SCJJ 五类复核。对原抽帧覆盖较少的时段，适合补充单框、低置信度采样及独立时间采样。当前完成了统计和候选抽查。
+
+### 3. 山西蓝白帽优先复核数据集
+
+#### 筛选与补采
+
+- 在 91 对已有 18,118 张图进行候选排序。使用 `no_hardhat`、未匹配戴帽框的人体头部、低置信度戴帽框，以及同一视频内人体框和头部位置均匹配的前后帧状态差异。用头部中心与周边的 HSV 颜色差和红色占比重排，抽查 227 个头部候选，优先纳入裁图中可确认的蓝帽和白帽。
+- 从 11 段原视频的 32 个窗口按视频时间每 2 秒采样，得到 163 张补采或定时抽查候选。使用现有 SCJJ TensorRT 引擎检查 `person,hardhat,no_hardhat`，置信度 0.25，最少 1 框，共 84 张触发。最终选入 23 张单框补采和 22 张定时抽查图。
+- 同一视频相邻候选至少间隔 3 秒，每 30 秒最多 4 张，并用头部位置、局部图像指纹和全图 SHA-256 排除近帧及完全相同的重复图片。最终保留 309 张，涵盖 11 段原视频，其中 142 张优先排查疑似误判或漏检，27 张属于低置信度蓝白帽候选。
+
+#### 发布与验证
+
+- 结果在 91 的 `/home/cdky/workspace/gitlab/vision-pipeline/data/shanxi/frame_extractor_hardhat`，按 `<点位>/{images,labels}` 保存。点位数量为 `bianliang` 13、`juchuang` 68、`maohan` 228。颜色候选为蓝 107、白 118、待确认 84，其中裁图目视确认的蓝帽 50 张、白帽 23 张。
+- 用已发布的 SCJJ `ep86` 五类 PT，以 640 输入和置信度 0.25 生成 309 份 LabelMe 预标注。逐张核对图像可解码、分辨率、文件哈希、同名 JSON、矩形框和相对图片路径。10 张定时抽查图保留空预标注供人工补框。
+- `selection_manifest.jsonl` 记录每张图的筛选原因、帽色复核状态、原视频和时间戳。按原视频分组标记 255 张训练候选及来自两段视频的 54 张留出候选。统计和参数见 `source_manifest.json`，筛选与发布日志位于 `output/shanxi-hardhat-priority-20261124.eCe8BX`。
+
+### 4. 固化安全帽有效数据筛选工具
+
+- 在 `proj/media-agent/third_party/vision-pipeline/scripts/training` 新增 `extract_hardhat_candidates.py` 和原视频补采模块 `hardhat_frame_supplement.py`，支持配置输入数据、补采模型、裁图复核、同视频去重、整段视频留出和 LabelMe 成果发布。工具和指南已同步到 91 服务器的 vision-pipeline 工程。
+- `pipeline_from_data_to_model.md` 第 4.4 节补充首轮 SCJJ TensorRT 候选排序、按视频时间补采、人工确认帽色、选择样本以及复用 `prelabel_to_labelme.py` 生成完整五类预标注的命令。
+- 在 91 的隔离运行目录验证 11 段山西现场视频。读取 18,118 组首轮候选，补采 31 个窗口的 152 张图，其中 82 张触发 SCJJ TensorRT。生成并验证 369 组原图和 LabelMe JSON，含 65 张整段视频留出样本和 17 份空预标注，通过图片哈希、抽样间隔、留出分组和拒绝覆盖检查。
+
+### 5. 山西烟火误报数据复采与去重
+
+- 汇总首轮 288 张触发图。对 11 段山西原视频按每 5 分钟一帧补采 320 张，使用与首轮 SHA-256 一致的 `weights/trt/fire` FP16 引擎，以置信度 0.25 复检，5 张触发，实际媒体时间与计划时间最大偏差 41 毫秒。
+- 按触发框位置、局部外观和场景相似度合并重复。反复出现的相似区域在同一视频中至少间隔 5 分钟，保留明显变化和孤立触发，并按全图哈希与局部外观继续去重。发布 33 组原图和 LabelMe JSON 到 91 的 `/home/cdky/workspace/gitlab/vision-pipeline/data/shanxi/frame_extractor_fire1`，包含 19 张首轮图、3 张低阈值触发补采和 11 张无触发对照。点位分布为 `bianliang` 23、`juchuang` 2、`maohan` 8。
+- 将输出的 24 个 `fire` 框改成待复核的 `other`。逐一核对原图哈希、解码尺寸、同名 JSON、相对路径、原框坐标和标签映射。本批模型无 `smoke` 触发。`selection_manifest.jsonl` 保留原检测标签、置信度和源视频时间。
+- 新增 `extract_fire_candidates.py` 与 `fire_frame_grid.py`，在 `pipeline_from_data_to_model.md` 第 4.5 节补充复用命令和 LabelMe 复核方式。脚本和指南已同步到 91。
+
+### 6. 山西烟火复核数据扩充
+
+- 对 11 段原视频按 20 秒间隔抽取 4,780 帧，用同一烟火 TensorRT 引擎以置信度 0.12 复检，4,286 帧检出 `fire`、`smoke` 或 `other`。扩充优先选择新触发的 `fire`、`smoke`，再按源视频轮换筛选置信度至少 0.25 的 `other`。
+- 新增 `expand_fire_candidates.py`，逐一检查全部候选。用全图哈希、媒体时间、画面相似度和同位置局部外观排除重复。新增样本与同源已选图至少间隔 30 秒，相似反复区域仍执行 5 分钟间隔，并比较跨视频的固定反光和设备区域。第 4.5.1 节记录复用方法，脚本和指南已同步到 91。
+- `data/shanxi/frame_extractor_fire1` 最终有 250 组原图与 LabelMe JSON，含 239 组有框预标注和 11 张原有空标签对照。原批 33 组的图片和 JSON 保留，新增 217 组均包含检测框。点位分布为 `bianliang` 86、`juchuang` 21、`maohan` 143。核对了文件哈希、配对、尺寸、时间间隔、区域去重和 `fire` 转 `other` 的映射。
+
+### 7. 山西烟火标注转换与模型重训
+
+- 在 91 将 `data/shanxi/labelme_fire` 的 250 张人工标注图按指南第 6 步转换为 COCO 和 YOLO，输出至 `data/dataset/fire_shanxi`。类别顺序为 `fire,smoke,other`。按整段视频分开 158 张训练图、42 张验证图和 50 张测试图。现场 `smoke` 图进入训练，现场 `fire` 图留在测试。
+- 旧数据验证和测试原为镜像，合并后重新按来源组划分。旧数据按来源和图片哈希保留代表图，排除 54 张内容相同但标注有冲突的图片。合并后的训练清单含 3,937 张旧图和 158 张现场图，旧火焰图重复 5 倍，现场图重复 8 倍，共 6,077 条，现场占比 20.8%。验证 236 张，测试 244 张。核对了 Ultralytics 加载行数、图像和标签配对、跨集合图像哈希与现场源视频隔离。
+- `prepare_fire_shanxi.py` 和 `evaluate_fire_shanxi.py` 已同步到 91，指南第 6.3 节补充了混合清单与评估离线流程。从官方 `weights/pretrained/yolov8s.pt` 初始化，输入 512，batch 64，AdamW 初始学习率 0.001，训练日志和检查点保存在 `output/fire-shanxi-20261124.cYxCGI`。
+- 完成 60 轮训练，按验证集误报和火焰召回选择 `last.pt`，发布至 `weights/train/fire_shanxi/fire_shanxi_detect_cls3_yolov8s_512.pt`，同时输出 `fire_shanxi_detect_config.json` 和 `training_report.json`。发布权重 SHA-256 为 `8dad49aaadd9e368f0deff2800eb83b4f2922ebcb77f32bcff95efc8581e34597`。重新加载发布权重复测，结果与报告一致。
+- 混合测试集 mAP50 从 0.184 提升至 0.704，mAP50–95 从 0.081 提升至 0.375。置信度 0.45 时，山西 49 张无烟火图的误报从 5 张降至 0 张，唯一标注火焰由旧模型命中、新模型漏检。两个测试子集的烟雾标注数量为 0，训练集有 1 张烟雾原图。
+
+### 8. 山西安全帽标注转换与模型重训
+
+- 在 91 将 `data/shanxi/labelme_hardhat` 的 309 张标注图按指南第 6 步转换至 `data/dataset/hardhat_shanxi`，类别顺序为 `person,hardhat,vest,no_hardhat,no_vest`。按原视频分出 201 张训练、54 张验证和 54 张测试，保留预先指定的两段测试视频。
+- SCJJ 既有验证集按源视频拆为验证和测试。源视频内距离既有评估图不足 12 秒的 27 张旧训练图从合并清单中排除。混合训练包含 2,561 张旧图和 201 张现场图，一般现场图列 7 次，40 张能与人工框对应的已确认蓝白帽图列 8 次，共 4,008 条，现场占比 36.1%。验证 399 张，测试 394 张。通过 Ultralytics 实际加载计数、集合间哈希和现场视频隔离检查。
+- 使用官方 `weights/pretrained/yolov8s.pt` 初始化，输入 640，batch 48，AdamW 初始学习率 0.001。在查看模型预测前复核现场独立测试集的 103 个安全帽框，确认 21 顶蓝帽和 32 顶白帽。训练记录及复核清单保存在 `output/hardhat-shanxi-20261124.Dx4Flc`。
+- 完成 60 轮训练。依据验证组的蓝白帽检出、真实未戴帽召回以及旧数据头部召回选出 `epoch15.pt`，发布为 `weights/train/hardhat_shanxi/hardhat_shanxi_detect_cls5_yolov8s_640.pt`，并生成配置和 `training_report.json`。发布文件 SHA-256 为 `90599dedd1b65e6c89e7baea77b2bf2c077a530128ce739154c70364eddce7b19`，重新加载复测与报告一致。
+- 置信度 0.45 时，山西独立测试集的蓝帽检出从 9/21 到 19/21，白帽从 6/32 到 27/32，全部安全帽由 24/103 到 69/103。戴帽被报为未戴帽由 27 降至 0，两个真实未戴帽框由旧模型命中、新模型均漏检。混合测试 mAP50 从 0.928 到 0.934，mAP50–95 从 0.726 到 0.673。复用步骤见指南第 6.4 节，脚本和指南已同步到 91。
+
+### 9. 山西安全帽定位精度与未戴帽召回复核
+
+#### 微调对照
+
+- 上轮发布权重在混合测试集上的 mAP50–95 为 67.27%，现场评估在置信度 0.45、匹配 IoU 0.50 下命中蓝帽 19/21、白帽 27/32，命中真实未戴帽 0/2。山西训练集只有 6 张含真实未戴帽的图像。
+- 在 91 的 `cdkyvison-cdky` 容器用上轮训练后期的 YOLOv8s `best.pt` 初始化两个分支。两组各训练 14 轮，使用 640 输入、AdamW、`lr0=0.0002`、`box=8.5`、`dfl=1.75`，关闭 Mosaic 和 MixUp，并缩小尺度、平移与颜色扰动。
+- 对照组使用原始训练清单。加权组用 `scripts/training/rebalance_hardhat_shanxi.py` 在固定的 4,008 个训练条目中，将真实未戴帽图像的抽样次数从 42 增至 138，已复核蓝白帽样本的抽样次数为 320。验证集、测试集和两组训练图像的身份一致。
+- 第三组沿用对照组的数据、超参和 14 轮训练，只将初始化换成原 SCJJ `ep86`。验证集选出 `last.pt`，混合 mAP50–95 为 77.45%，在 0.45 置信度下命中蓝帽 5/5、白帽 7/7、真实未戴帽 6/9，戴帽误报数为 0。
+- 用 `scripts/training/evaluate_hardhat_refinement.py` 比较原发布权重、各微调起点和训练检查点。验证组先约束蓝白帽检出、戴帽误报、总戴帽命中和旧数据头部召回。真实未戴帽召回允许比验证集最佳者少命中 1 个框，再按混合验证集 mAP50–95 选模。用于复测的 394 张混合测试图来自上一轮，包含 54 张山西现场图。
+
+#### 原测试集复测
+
+| 权重 | 混合 mAP50–95 | 山西蓝帽 | 山西白帽 | 真实未戴帽 | 戴帽报未戴帽 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原 SCJJ | 72.63% | 9/21 | 6/32 | 2/2 | 27 |
+| 山西上轮发布权重 | 67.27% | 19/21 | 27/32 | 0/2 | 0 |
+| 上轮后期 `best.pt` | 73.22% | 18/21 | 27/32 | 0/2 | 0 |
+| 原清单微调 `epoch12.pt` | 73.67% | 18/21 | 24/32 | 0/2 | 0 |
+| 现场未戴帽加权 `epoch2.pt` | 72.45% | 17/21 | 17/32 | 0/2 | 4 |
+| 原 SCJJ 热启动 `last.pt` | 74.08% | 17/21 | 26/32 | 0/2 | 0 |
+
+- 表中现场指标的置信度为 0.45，匹配 IoU 为 0.50。原清单微调 `epoch12.pt` 由验证集选出，权重及报告位于 91 的 `/home/cdky/workspace/gitlab/vision-pipeline/weights/train/hardhat_shanxi_refined`。与初始化相比，原清单微调的混合测试 mAP50–95 高 0.45 个百分点，白帽少命中 3 个框。现场未戴帽加权组出现更多现场戴帽误报。
+- 原 SCJJ 热启动组的混合测试 mAP50 为 94.72%，mAP50–95 较山西上轮发布权重提高 6.81 个百分点。标签为 `no_hardhat` 的混合测试 AP50–95 从 59.75% 提升到 64.90%，两例现场真实未戴帽仍漏检。0.55 置信度下现场蓝帽命中 17/21，白帽 23/32。板端效果待实测。
+- 热启动候选、配置和完整报告位于 91 的 `/home/cdky/workspace/gitlab/vision-pipeline/weights/train/hardhat_shanxi_scjj_warmstart`。候选文件为 `hardhat_shanxi_refined_detect_cls5_yolov8s_640.pt`，SHA-256 为 `24874d6c2d2820da564579455446cf82a8d4b4d192691c9e859fcc1c7e797770a`。两种导出候选均重新加载并复跑 394 张回归图，显示的类别计数、颜色计数及戴帽误报与报告一致。
+- 真实未戴帽测试框来自同一段视频，按 640 输入缩放后短边均约 6.5 像素。原 SCJJ 对两个框的置信度分别约为 0.61、0.54，山西上轮权重和原清单微调权重在 0.005 置信度下均无 IoU ≥ 0.50 的未戴帽框。现场训练集的 6 个未戴帽框中只有 2 个短边小于 8 像素。
+- 同一 YOLOv8s 训练轨迹上，对上轮发布权重和两个后期权重做了 25%、50%、75% 三档插值。六个插值权重均未通过 0.55 置信度下的真实未戴帽召回约束。现场验证组上以 640、800、960 输入复测，原清单微调组的真实未戴帽分别命中 6/9、2/9、3/9。更高分辨率多命中了部分戴帽框，真实未戴帽召回未改善。
+
+#### 现场补标样本
+
+- 从 7 段训练视频的 686 张历史 `no_hardhat` 触发图筛到 75 张候选，去掉与既有标注重复或处于已标注帧前后 5 秒内的图像，并做时间间隔采样。查看头部和上半身后整理 13 张五类 LabelMe 预标注到 91 的 `/home/cdky/workspace/gitlab/vision-pipeline/data/shanxi/labelme_hardhat_refine_review`。其中有 7 张疑似真实未戴帽、3 张白帽误报、2 张红帽误报和 1 张佩戴状态待核验。逐张核对整图标注后可加入训练组。
+- 后续优先补不同视频、点位和人员轨迹中的远景真未戴帽，以及弱光蓝帽、反光白帽。抽样时统计 640 输入上短边小于 8 像素和 8 至 16 像素的头框数量，按原视频和人员轨迹给新数据分组，另留包含真实未戴帽的现场视频进行独立评估。
+
+### 10. 山西烟火与安全帽 RK3588 模型包发布
+
+- 在 91 的训练容器用现有 `platforms/rk3588/quantize/convert_train_pt_to_rknn.sh` 导出 ONNX 并量化为 RK3588 INT8。使用项目固定的 RKNN Toolkit2 2.3.2。每个模型从训练集选用 128 张旧图、72 张山西图进行校准，并按板端等比缩放和填充值 114 预处理。烟火输入为 512×512，安全帽输入为 640×640，均保留三尺度的 6 路框和分类输出。
+- 用 `tools/model_pkg.py single` 加密打包。烟火使用 `fire_shanxi` 优化权重，事件目标为 `fire`、`smoke`。安全帽使用 `hardhat_shanxi_scjj_warmstart` 优化权重，保留五类，输出过滤为 `hardhat`、`no_hardhat`，事件目标为 `no_hardhat`。
+- 91 的 `/home/cdky/workspace/gitlab/vision-pipeline/weights/rk3588/fire-detection` 新增 `fire_detection_rk3588_1_3.pkg`，SHA-256 为 `6971cdcc7bbf1672d9198a706fda0503bba2b9d73d81e1627cabfacf9420fa5c`。同根目录的 `hardhat-detection` 新增 `hardhat_detection_rk3588_1_6.pkg`，SHA-256 为 `becee4ac1b3128cbcf16e218bc946f93df2667bd1b41d35ca73c9818215f1995`。旧烟火 `1_2` 和旧安全帽 `1_5` 包及两目录原有配置、裸 RKNN 的发布前后哈希一致。本地工程中的同名事件目录已同步两个新包。
+- 在 79 的 RK3588 板使用板上 `edgeDeploy` 和 RKNN Runtime 2.3.0 直接加载加密包。烟火 7 张、安全帽 8 张均完成推理，旧包也通过同批样图。现场抽测仍复现 1 例火焰和 2 例未戴帽漏检。新包已存入板端 `/home/firefly/workspace/test/weights/rk3588` 下对应事件目录，并核对 SHA-256。
+- 量化与验包记录位于 91 的 `/home/cdky/workspace/gitlab/vision-pipeline/output/rk3588-shanxi-20261124.ghvdhU`。板端推理日志位于 `/home/firefly/workspace/test/rk3588-shanxi-20261124.AHxyYV`。
+
+### 11. 烟火事件时空确认与 RK3588 67 板验证
+
+#### 事件规则
+
+- `media_agent` 的 `algorithm/eventEdge` 为 `fire-detection` 新增 `smoke_fire` 判定类型。火焰和烟雾分别按摄像头、类别和区域关联检测框，使用有效帧数、命中比例、时间跨度和最大命中间隔确认。同一区域持续事件只报一次，独立位置可单独触发。同一区域高度重叠的烟火共用告警生命周期，两类证据各自累计。
+- 随安装交付的 `config/Event.yaml` 中，火焰默认确认置信度为 0.55，在 2.2 秒窗口内至少命中 4 帧，首末命中跨度至少 650 毫秒。烟雾为 0.50，在 3.2 秒窗口内至少命中 5 帧，跨度至少 1.2 秒。两类命中比例均至少 60%。确认后用较低阈值维持事件，持续失去证据才解除。规则使用检测框、置信度和时间。
+- `media_agent` 将解码帧的 PTS 时间、包到达时间和解码代次接入烟火事件。重复时间戳不累计，重连、明显回退或时钟切换时重置烟火证据。旧事件库入口和其他事件的计时方式继续兼容。使用自定义 `Event.yaml` 的设备需要将 `fire-detection` 改用 `smoke_fire` 配置才启用新规则。
+
+#### 构建与部署
+
+- 在 92 的 SDK 202606 容器，用隔离源码执行 `./scripts/build.sh --target aarch64 --jobs 8 --install --cmake-arg -DBUILD_TEST=ON`。首次增量构建因同步包保留源文件时间，复用了依赖旧 `FrameBundle` 布局的对象，导致 67 板首轮 RTSP 解码崩溃。移出该构建和交付目录后，重新解包并从空构建目录编译，核对了解码、事件入口和流水线重新编译。
+- 最终交付目录为 92 的 `/home/cdky/workspace/github/cross-proj/outputs/rk3588-smoke-fire-20261124/`，包含安装目录、压缩包、构建日志和校验清单。主程序 SHA-256 为 `5f1ff3654a4a1c80cc0b0315c65ccc41ff8bb5f796ef9db04a035f88e1f5eda3`。67 板在 `/home/linaro/workspace/fire-event-20261124.BlmkTg/install/` 使用已配备的兼容动态加载器和独立 IPC socket 验证。压缩包、主程序、事件库、事件配置和测试程序哈希均通过校验。
+- 板端明确加载 91 新生成的 `fire_detection_rk3588_1_3.pkg` 与 `hardhat_detection_rk3588_1_6.pkg`，两包哈希和量化发布记录一致。aarch64 的 `event_api_test --smoke-fire-only` 与完整 `event_api_test` 均通过，覆盖跨位置误累计、烟火独立触发、不同火点、重复帧、断流、命中比例、重复告警和区域合并。
+
+#### 67 板 RTSP 对照
+
+- 使用 IPC 11200 和同一路 1280×720 RTSP，烟火与安全帽两个新包同时加载，任务阈值均为 0.2。有效用例的平台心跳均为 1 路成功，稳定推理为 17.0～18.0 FPS。无火的 `hat2.mp4` 片段观察 18 秒，烟火误报从 1 次降至 0 次，旧规则误报框置信度为 0.356。场地干扰片段的两版烟火上报均为 0 次。
+- 用量化验包的有标签样图循环成流，持续火焰在 14 秒内由 3 次上报降至 1 次，首报置信度约 0.890。仅烟雾用例收到 1 次 `smoke` 告警，置信度 0.813。未戴安全帽用例收到 1 次 `hardhat-detection` 告警，目标为 `no_hardhat`，置信度 0.903。
+- 山西标注火焰、山西标注烟雾及 `fire_person.mp4` 大火片段在两版中均未产生烟火告警。循环样图验证了推理到 IPC 的阳性链路，现场片段结果仍需纳入召回评估。
+- 测试程序和推流均退出，67 的 `media-agent.service` 仍为 `active`，主进程 PID 为 632603。测试明细和原始日志保存在 `outputs/rk3588-smoke-fire-20261124/board-67/`。
+
+## 2026-11-23
+
+### 1. 蓝色、白色安全帽识别问题排查与优化方案
+
+#### 数据与模型核对
+
+- 在 91 的 `vision-pipeline` 核对 `data/dataset/hardhat`。训练集 6,075 张，包含 7,158 个 `hat` 框和 88,218 个 `person` 框，未戴帽头部框是戴帽框的约 12.3 倍。`val` 与 `test` 的 1,506 张图片和对应标签逐文件一致。训练标签记录佩戴状态，颜色覆盖通过抽查核对。96 个随机训练戴帽框中可见蓝帽和白帽，各颜色的完整分布及其现场代表性待核对。
+- 核对本地与 91 的旧权重 SHA-256 一致。`hardhat_detect_cls2_yolov8s_512.pt` 为 YOLOv8s 512，两类依次为 `hat` 和 `person`，其中 `person` 表示未戴帽的头部。解包确认 EIC7700 `hardhat-detection` 的 `1_4` 对应这套两类 512 模型，`1_5` 和 `1_8` 对应 SCJJ 五类 640 模型。SCJJ 的 `person` 表示整人，`no_hardhat` 对应未戴帽事件。RK3588 `1_1` 和 `1_2` 的旧模型 ID 1 分别映射为 `person` 和 `nohat`。现场任务以实际加载的包、运行配置和事件标签为准。
+
+#### 离线对照
+
+- 在 91 的 `vision-pipeline:dev` 容器使用 Ultralytics 8.3.203 对同一批 685 张 SCJJ 历史验证图片运行两个 PT。旧两类模型使用 512，SCJJ `ep86` 使用 640。固定置信度 0.55、NMS IoU 0.45，按佩戴状态分别以 IoU ≥ 0.5 进行一对一匹配。戴帽框召回为 `367/786` 和 `727/786`，未戴帽头部召回为 `104/674` 和 `534/674`。同口径下，戴帽真值框匹配到了 `0` 和 `9` 个未戴帽预测。该批图片也是 SCJJ 的历史验证集，随机抽查的 120 个戴帽框以黄帽为主，蓝帽、白帽现场误报率待专项复测。
+
+#### 同尺寸 PT 验证
+
+- 在同一 91 容器读取两个数据集原有的 `val.txt`。`hardhat/val` 有 1,506 张图、1,889 个戴帽框和 23,296 个未戴帽头部框。`scjj/val` 有 685 张图、786 个戴帽框和 674 个未戴帽头部框。评估统一为戴帽和未戴帽头部两类。旧模型使用 ID 0/1，SCJJ 使用 ID 1/3。
+- 两个 PT 分别以 512 和 640 方形输入完整跑两套验证集。Ultralytics 推理固定候选置信度 0.001、分类别 NMS IoU 0.45、每图最多输出 300 框。复用 `evaluation/yolov8_det_quantization/evaluate.py` 计算 COCO AP 和置信度 0.55、匹配 IoU 0.5 的工作点指标。
+
+| 验证集 | 输入尺寸 | `hardhat` mAP50 / mAP50–95 | `scjj` mAP50 / mAP50–95 |
+| --- | ---: | ---: | ---: |
+| `scjj/val` | 512 | 45.54% / 20.48% | 90.11% / 61.45% |
+| `scjj/val` | 640 | 64.98% / 31.57% | 94.27% / 68.71% |
+| `hardhat/val` | 512 | 93.95% / 67.38% | 25.77% / 12.87% |
+| `hardhat/val` | 640 | 95.61% / 68.99% | 25.16% / 11.94% |
+
+- `scjj/val` 在 640、置信度 0.55 时，旧模型和 SCJJ 的戴帽召回分别为 66.67%（524/786）和 92.62%（728/786），未戴帽召回分别为 31.60%（213/674）和 79.67%（537/674），未戴帽精确率分别为 99.53%（213/214）和 97.11%（537/553）。
+- 两个输入尺寸下，SCJJ 在 `scjj/val` 领先，旧模型在 `hardhat/val` 领先。当前类似 SCJJ 的工业现场优先以 SCJJ 为基线。两套验证集各自来自相应的训练数据体系，现场泛化及蓝帽、白帽告警表现仍需独立视频验收。
+
+#### 优化与验收方案
+
+- 用实际报警视频和同机位正常视频补标蓝帽、白帽、其他颜色及真未戴帽样本，优先覆盖远距离、反光、背光、遮挡和普通帽子等易混淆目标。按摄像头、视频片段和人员轨迹去重分组，留出独立测试集。颜色用于采样和评估，佩戴状态沿用相应模型的类别与标注框定义。
+- 在新数据版本上复用实际部署模型的权重和输入尺寸做微调，与旧权重同集比较。EIC7700 可用现有 SCJJ `1_8` 作为候选基线，训练对应的 SCJJ PT 时同时保留反光衣等原有五类样本。旧两类包先以对应的 YOLOv8s PT 做 512 对照，远距离小框召回仍不足时再评估同数据的 640 方案和板端吞吐。
+- 用同一批原始帧逐层比对 PT、量化包和 `media_agent` 告警，核对颜色通道、缩放补边、类别 ID、阈值及事件触发。校准图片从训练集选取，覆盖目标颜色、照明和目标尺寸。以蓝帽和白帽各自的戴帽召回、戴帽人员误报率、真未戴帽事件召回及板端延迟验收。本次完成数据、包和 PT 离线对照。新模型训练、重新量化及现场板端验证待专项样本齐备后进行。
+
 ## 2026-11-19
 
 ### 1. P550 RISC-V sysroot 挂载失败修复

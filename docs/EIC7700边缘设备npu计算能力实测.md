@@ -53,8 +53,7 @@ ONNX 导出、校准、编译和运行均显式固定为 640×640，不能按文
 
 ### 3.1 执行过程
 
-流程遵循 `proj/media-agent/third_party/vision-pipeline/docs/pt_to_eic7700_deployment.md`
-的既有路径，没有新增量化脚本：
+本次使用已有量化脚本，流程参见 [EIC7700 量化与调试](../proj/media-agent/third_party/vision-pipeline/docs/vision_pipeline_workflow.md#eic7700-量化与调试)。
 
 1. 在 91 服务器导出三头 YOLOv8 ONNX，输出形状为 `[1,144,80,80]`、
    `[1,144,40,40]`、`[1,144,20,20]`。
