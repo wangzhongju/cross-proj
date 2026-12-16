@@ -24,6 +24,7 @@ packages
 !/packages/
 /packages/*
 !/packages/SHA256SUMS
+!/packages/README.md
 P550
 linux-eswin
 uboot-eswin

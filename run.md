@@ -1,10 +1,10 @@
 # 双架构交叉编译运行手册
 
-默认组合为 ESWIN 202606（P550 / EIC7700，Ubuntu 24.04 riscv64）和 RK3588（Ubuntu 22.04 aarch64）。首次执行按第 1、2 节操作即可。第 3 节是相同流程的交互式分步命令，第 4 节切换旧 SDK，第 5 节用于更换内核或从源码制镜。各节是独立入口。要查某个脚本何时运行、会修改哪些文件或如何清理挂载，请看 [脚本使用指南](scripts/README.md)。
+默认组合为 ESWIN 202606（P550 / EIC7700，Ubuntu 24.04 riscv64）和 RK3588（Ubuntu 22.04 aarch64）。首次执行按第 1、2 节操作即可。第 3 节是相同流程的交互式分步命令，第 4 节切换旧 SDK，第 5 节用于更换内核或从源码制镜。各节是独立入口。各脚本的功能和调用关系见 [脚本速查](scripts/README.md)。
 
 ## 1. 宿主机准备
 
-从 [README](README.md) 确认主机工具和包来源。下面的命令在 Linux 宿主机执行。已有 `arch_dev` 工作区时，进入该工作区，跳过克隆。若在 92 的 `/home/cdky/workspace/github/save/cross-proj` 本身执行，跳过 rsync。
+先确认 [宿主机工具](README.md#从-github-开始) 和 [依赖包清单](packages/README.md)。下面的命令在 Linux 宿主机执行。已有 `arch_dev` 工作区时，进入该工作区，跳过克隆。若在 92 的 `/home/cdky/workspace/github/save/cross-proj` 本身执行，跳过 rsync。
 
 ```bash
 git clone --depth 1 --branch arch_dev git@github.com:wangzhongju/cross-proj.git
@@ -74,9 +74,12 @@ cd /workspace
 ./scripts/riscv_env_setup.sh /workspace P550 cleanup
 ```
 
+- `status` 中，202606 看 `disk image` 指向的 `.img`，202507 看 `root image` 和 `boot image` 指向的 `.ext4`。未使用的镜像类型显示 `not found` 属于正常情况。
 - `setup` 为完整镜像建立 loop 分区，或扩容并挂载独立 ext4。它绑定设备、proc、sys、临时目录、DNS 和工作区，备份工具链 sysroot，再将 `/opt/riscv/sysroot` 指向目标根分区。
 - `deps` 核对编译器、FFmpeg、Protobuf、yaml-cpp、OpenSSL 和 ESWIN 软件包。全部已安装时直接检查包状态和目标 `protoc`，不刷新源。缺包时通过 chroot 联网安装，修改会保存在镜像里。要额外安装包，可在挂载期间执行 `./scripts/riscv_env_setup.sh /workspace P550 exec 'apt-get install -y libyaml-cpp-dev'`。
 - 编译器前缀为 `/opt/riscv/bin/riscv64-unknown-linux-gnu-`。`cleanup` 先恢复工具链，再卸载绑定目录、文件系统和对应的 loop。手动流程中断后，在同一容器和 SDK 版本下执行 `cd /workspace && ./scripts/riscv_env_setup.sh /workspace P550 cleanup`，再切换 SDK、重启或停止容器。不要直接删除挂载目录。
+
+自动验证可在容器内的命令前设置变量，例如在宿主机执行 `./docker/docker.sh start 'JOBS=4 ./scripts/verify_cross_compile.sh /workspace P550'` 可降低编译并发。确认依赖齐全时，`SKIP_DEPS=1` 会跳过新版的 `deps`，仍检查 dpkg 和 apt。`KEEP_MOUNT=1` 会保留挂载，验证失败时也需手动执行上述 `cleanup`。
 
 ### 3.2 RK3588
 
@@ -152,6 +155,8 @@ cd /workspace
 ./scripts/riscv_env_setup.sh /workspace P550 cleanup
 ./scripts/verify_cross_compile.sh /workspace P550
 ```
+
+旧版桌面制镜中断时，在容器内执行 `./scripts/prepare_desktop_build_env.sh status`。`recover` 会按路径匹配挂载和 loop 设备，范围可能包含旧工程。确认构建已结束、相关设备均可释放后，才执行 `./scripts/prepare_desktop_build_env.sh recover`。普通交叉编译中断按第 3.1 节清理即可。
 
 ## 6. 复现 Release 库体积
 

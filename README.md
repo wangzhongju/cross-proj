@@ -1,6 +1,6 @@
 # cross-proj 双架构交叉编译环境
 
-在一套 Ubuntu 24.04 容器内构建 EIC7700（RISC-V 64）和 RK3588（AArch64）的 `media-agent`。日常编译使用已装好目标依赖的镜像和 sysroot，重建 ESWIN 系统镜像另有入口。操作步骤见 [运行手册](run.md)，各脚本的用途和调用顺序见 [脚本使用指南](scripts/README.md)。
+在一套 Ubuntu 24.04 容器内构建 EIC7700（RISC-V 64）和 RK3588（AArch64）的 `media-agent`。日常编译使用已装好目标依赖的镜像和 sysroot，重建 ESWIN 系统镜像另有入口。操作步骤见 [运行手册](run.md)，各脚本的用途和调用关系见 [脚本速查](scripts/README.md)。
 
 ## 从 GitHub 开始
 
@@ -27,7 +27,7 @@ cd cross-proj
 
 ## 大文件清单
 
-Git 只跟踪 [SHA256SUMS](packages/SHA256SUMS)、准备脚本、源码版本和补丁。下表中的原包均留在 `packages/`，解包后还要为工作镜像、工具链、构建输出及 Docker 留足空间。所有 `.tar.zst` 内已带工程相对路径，应从**工程根目录**展开。优先让 `./scripts/prepare.sh` 按需校验、复制和解包，保留可执行位与符号链接。
+`packages/` 下只有 [包清单与更新方法](packages/README.md) 和 [SHA256SUMS](packages/SHA256SUMS) 纳入 Git。下表列出原包与工程路径的对应关系。将原包留在 `packages/`，由 `./scripts/prepare.sh` 校验、复制和解包。请为解包后的工作镜像、工具链、构建输出及 Docker 留足空间。
 
 | 模式 | `packages/` 下的文件 | 准备后的工程路径与用途 |
 | --- | --- | --- |
