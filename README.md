@@ -1,6 +1,6 @@
 # cross-proj 双架构交叉编译环境
 
-在一套 Ubuntu 24.04 容器内构建 EIC7700（RISC-V 64）和 RK3588（AArch64）的 `media-agent`。日常编译使用已装好目标依赖的镜像和 sysroot，重建 ESWIN 系统镜像另有入口。两条流程详见 [run.md](run.md)。
+在一套 Ubuntu 24.04 容器内构建 EIC7700（RISC-V 64）和 RK3588（AArch64）的 `media-agent`。日常编译使用已装好目标依赖的镜像和 sysroot，重建 ESWIN 系统镜像另有入口。操作步骤见 [运行手册](run.md)，各脚本的用途和调用顺序见 [脚本使用指南](scripts/README.md)。
 
 ## 从 GitHub 开始
 
