@@ -270,7 +270,11 @@ function make_images()
         sed -i "s/7700/7702/g" ${WORK_DIR}/${board_name}/risc-v-gadget/Makefile
     fi
     cd ${WORK_DIR}/${board_name}
-    sudo rm -rf ${WORK_DIR}/${board_name}/ubuntu_output && sudo ${WORK_DIR}/${board_name}/risc-v-gadget/ubuntu-image --workdir ${WORK_DIR}/${board_name}/ubuntu_output --debug classic ${WORK_DIR}/${board_name}/risc-v-gadget/image-definition-${board_name}.yaml | tee output.txt
+    # en_US.UTF-8 is not available until the target locales package is configured.
+    sudo rm -rf "${WORK_DIR}/${board_name}/ubuntu_output" || return 1
+    sudo env LANG=C.UTF-8 LC_ALL=C.UTF-8 "${RISCV_PATH}/ubuntu-image" \
+        --workdir "${WORK_DIR}/${board_name}/ubuntu_output" --debug classic \
+        "${RISCV_PATH}/image-definition-${board_name}.yaml" | tee output.txt
     sudo mv ${WORK_DIR}/${board_name}/ubuntu_output/*.img ${WORK_DIR}/${board_name}/output/
     sudo chown "$(id -u):$(id -g)" ${WORK_DIR}/${board_name}/output/*.img 2>/dev/null || true
     cd ${WORK_DIR}/${board_name}/output/
