@@ -1,6 +1,6 @@
 # 双架构交叉编译运行手册
 
-**首次使用只执行第 1、2 节。** 验证目标为 P550（ESWIN 202606，Ubuntu 24.04 riscv64）和 RK3588（Ubuntu 22.04 aarch64）。验证程序随脚本提供，`proj/` 可以不存在。第 3 至 6 节是按需选择的独立操作。
+**首次使用只执行第 1、2 节。** 验证目标为 P550（ESWIN 202606，Ubuntu 24.04 riscv64）和 RK3588（Ubuntu 22.04 aarch64）。验证程序随脚本提供，`proj/` 可以不存在。第 3 至 5 节按需选用。编译 `media-agent` 和 `algorithm` 见[第 6 节](#6-开发者接入业务项目)。
 
 ## 1. 获取仓库和依赖包
 
@@ -142,9 +142,130 @@ cd /workspace
 
 ## 6. 开发者接入业务项目
 
-第 2 节完成后，开发者自行选择源码版本，准备 `proj/` 下的项目、子模块、第三方依赖和构建参数。工作区会挂载到容器的 `/workspace`。RISC-V 项目在第 3.1 节加载 SDK 环境后、执行 `cleanup` 前编译。AArch64 项目可使用 `RK3588_SDK_ROOT` 指向的工具链和 sysroot。
+完成第 1、2 节后，按 6.1 准备 `proj/media-agent` 和子模块 `third_party/algorithm` 的依赖。按目标架构选择 6.2 或 6.3，最后按 6.4 检查产物并退出。`prepare.sh` 只准备交叉编译环境，业务源码和依赖由开发者管理。
 
-已有的 [RK3588 业务脚本](rk3588-sdk/scripts/README.md) 只适用于已备好兼容版本的 `media-agent`。项目构建、打包和算法依赖维护由开发者负责。历史依赖包布局与软链接用途见 [包清单](packages/README.md#算法依赖和软链接)。
+**只需要主程序时，跳过标有“可选”的部分。** `media-agent` 通过 CMake 直接编译并链接 `algorithm`，无需先安装独立算法库。
+
+**只需要独立算法库时**，保留环境设置和可选部分，跳过主程序的编译和 `file` 检查。
+
+### 6.1 在宿主机准备项目依赖
+
+在 `cross-proj` 根目录执行。示例使用已下载的 `media-agent`（`aac96ec`）、`algorithm`（`20b9bd4`）、`edgeDeploy`（`f2009c4`）和 `protocol`（`9808266`）。检查这三个子模块的版本，行首为 `-` 表示尚未初始化，`+` 表示与主工程记录的提交不同。
+
+```bash
+git -C proj/media-agent submodule status -- \
+  third_party/algorithm third_party/edgeDeploy third_party/protocol
+```
+
+两种架构的算法库都需要目标平台的预编译依赖。以下命令会复用已有目录，不会覆盖已准备好的依赖。目录不存在时，先校验 [packages 中的项目包](packages/README.md#算法依赖和软链接)，再提取所需文件。只编译一种架构时可删去另一条 `unpack_deps` 调用。
+
+- P550 缺少 `riscv/ubuntu24.04` 时，需额外准备 `packages/riscv-ubuntu24.04.tar.zst`（8 号包）。
+- RK3588 复用第 1 节的 `rk3588-ubuntu22.04.tar.zst`（3 号包）。第 2 节已提取 sysroot，这里只提取算法依赖，跳过历史软链接。
+
+```bash
+(
+  set -eo pipefail
+  unpack_deps() {
+    local pkg=$1 dest=$2
+    if [[ -d "$dest" ]]; then
+      echo "Using $dest"
+      return
+    fi
+    (cd packages && awk -v p="$pkg" '$2 == p' SHA256SUMS | sha256sum -c -)
+    tar --zstd --no-same-owner -xf "packages/$pkg" "$dest"
+  }
+
+  unpack_deps riscv-ubuntu24.04.tar.zst \
+    proj/media-agent/third_party/algorithm/3rdparty/riscv/ubuntu24.04
+  unpack_deps rk3588-ubuntu22.04.tar.zst \
+    rk3588-sdk/algorithm-thirdparty/arm/ubuntu22.04
+)
+```
+
+如果主工程或子模块的 `build-riscv64`、`build-aarch64` 目录曾使用其他工具链，先备份并移走相应目录，以免复用旧的 CMake 缓存。
+
+确认依赖就绪后，从宿主机进入容器。若当前工作区的容器已经启动，用 `./docker/docker.sh init` 进入。
+
+```bash
+./docker/docker.sh start
+```
+
+6.2、6.3 均在容器的 Bash 中执行，可在同一容器内依次运行。请连同外层括号一起复制，任一步失败会停止该段。两种架构均使用 `Release` 和 6 个并行任务，内存不足时调小 `--jobs`。
+
+`ALGORITHM_AUTO_PACKAGE_THIRDPARTY=OFF` 禁止在编译容器中自动打包依赖。若报 `Missing third-party package`，按提示检查对应目录是否完整。
+
+### 6.2 P550 交叉编译 riscv64
+
+本段使用 ESWIN 202606，已包含第 3.1 节的挂载和环境设置。若已手动挂载 P550，请先按第 3.1 节执行 `cleanup`。退出子 Shell 时，`trap` 自动恢复 sysroot 并卸载镜像。为避免构建目录和 sysroot 中同名 FFmpeg 库的搜索路径冲突，示例关闭构建目录的 RPATH，保留安装目录的 RPATH。
+
+```bash
+(
+  set -eo pipefail
+  cd /workspace
+  export SDK_VERSION=202606
+  trap '/workspace/scripts/riscv_env_setup.sh /workspace P550 cleanup' EXIT
+  ./scripts/riscv_env_setup.sh /workspace P550 setup
+  ./scripts/riscv_env_setup.sh /workspace P550 deps
+  source ./scripts/source_sdk_env.sh P550
+  cd /workspace/proj/media-agent
+
+  # 编译主程序及其依赖
+  ./scripts/build.sh --target riscv64 --type Release --jobs 6 --install \
+    --cmake-arg -DALGORITHM_AUTO_PACKAGE_THIRDPARTY=OFF \
+    --cmake-arg -DCMAKE_SKIP_BUILD_RPATH=ON
+  file -E build-riscv64/install/media_agent
+
+  # 可选，单独编译并安装 algorithm
+  ./third_party/algorithm/scripts/build.sh --target riscv64 --type Release --jobs 6 --install \
+    --cmake-arg -DALGORITHM_AUTO_PACKAGE_THIRDPARTY=OFF
+  file -E third_party/algorithm/build-riscv64/install/lib/libcdky_*.so
+)
+```
+
+### 6.3 RK3588 交叉编译 aarch64
+
+容器已设置 `RK3588_SDK_ROOT`。单独编译 `algorithm` 时显式复用 `media-agent` 的工具链文件，使两个工程使用相同的 GCC 10.3 和 Ubuntu 22.04 sysroot。Eigen 直接使用子模块自带的头文件。
+
+```bash
+(
+  set -eo pipefail
+  cd /workspace/proj/media-agent
+  eigen="$PWD/third_party/algorithm/3rdparty/eigen3"
+
+  # 编译主程序及其依赖
+  ./scripts/build.sh --target aarch64 --type Release --jobs 6 --install \
+    --cmake-arg -DALGORITHM_AUTO_PACKAGE_THIRDPARTY=OFF \
+    --cmake-arg "-DEIGEN3_INCLUDE_DIR=$eigen"
+  file -E build-aarch64/install/media_agent
+
+  # 可选，单独编译并安装 algorithm
+  ./third_party/algorithm/scripts/build.sh --target aarch64 --type Release --jobs 6 --install \
+    --cmake-arg -DALGORITHM_AUTO_PACKAGE_THIRDPARTY=OFF \
+    --cmake-arg "-DEIGEN3_INCLUDE_DIR=$eigen" \
+    --cmake-arg "-DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/aarch64-toolchain.cmake"
+  file -E third_party/algorithm/build-aarch64/install/lib/libcdky_*.so
+)
+```
+
+### 6.4 核对产物并退出
+
+构建脚本成功时输出 `Build succeeded` 和 `Install prefix`。`file` 应显示 `ELF 64-bit` 和对应架构。下表路径相对于宿主机的 `proj/media-agent/`，`<arch>` 取 `riscv64`（`RISC-V`）或 `aarch64`（`ARM aarch64`）。
+
+| 构建内容 | 安装产物 |
+| --- | --- |
+| 主程序及随附动态库 | `build-<arch>/install/media_agent`、`build-<arch>/install/lib/` |
+| 独立算法库 | `third_party/algorithm/build-<arch>/install/lib/libcdky_track.so`、同目录的 `libcdky_event.so` |
+| P550 额外推理库 | 对应安装目录下的 `lib/libcdky_eic7700_infer.so` |
+
+当前 `algorithm` 的 `cmake/generate.cmake` 将 `CMakeLists.txt` 误写成 `cMakelists.txt`，可能打印 `FATALERRORRequired algorithm module is missing`。若随后显示对应的 `Algorithm module added`，构建退出码为 0 且产物架构正确，该行是误报。若出现 `CMake Error` 或构建中断，先检查实际缺失的模块或依赖。
+
+如果编译了 P550，先确认日志中出现 `detached`。在容器中输入 `exit` 返回宿主机，再执行以下命令。构建产物保留在宿主机工作区。板端外设和 NPU 功能需要另行验证。
+
+```bash
+./docker/docker.sh stop
+```
+
+兼容版本的 `media-agent` 还可参考 [RK3588 业务脚本](rk3588-sdk/scripts/README.md)。
 
 ## 附录 A 更换 RK3588 厂商镜像时
 
