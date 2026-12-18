@@ -16,7 +16,7 @@ sdk=eswin-sdk-202606-ubuntu
 files=("$tool" "$arm")
 case "$mode" in
     default|sources-202606)
-        files+=(rk3588-ubuntu22.04.tar.zst riscv-ubuntu24.04.tar.zst)
+        files+=(rk3588-ubuntu22.04.tar.zst)
         if [[ $mode == default ]]; then files+=(p550-202606.tar.zst); fi ;;
     legacy|sources-202507)
         sdk=eswin-sdk-20250730
@@ -28,14 +28,14 @@ if [[ $mode == sources-* ]]; then files+=("$sdk-sources.tar.zst"); fi
 
 if [[ ${2:-} == --list ]]; then printf '%s\n' "${files[@]}"; exit 0; fi
 die() { echo "prepare: $*" >&2; exit 1; }
-for cmd in git tar zstd sha256sum; do
+for cmd in tar zstd sha256sum awk cmp; do
     command -v "$cmd" >/dev/null || die "install $cmd on the host"
 done
 missing=0
 for f in "${files[@]}"; do
     if [[ ! -s packages/$f ]]; then echo "Missing packages/$f" >&2; missing=1; fi
 done
-(( missing == 0 )) || die "see README.md for required packages"
+(( missing == 0 )) || die "see packages/README.md for required packages"
 (
     cd packages
     for f in "${files[@]}"; do
@@ -59,7 +59,8 @@ unpack() {
     if (( existing == $# )); then echo "Keep existing: $*"; return; fi
     (( existing == 0 )) || die "incomplete installation of $archive ($*). Check the existing paths."
     echo "Extract $archive"
-    tar --zstd --no-same-owner -xf "packages/$archive" -C "$stage"
+    # Some bundles also contain application dependencies. Select only SDK paths.
+    tar --zstd --no-same-owner -xf "packages/$archive" -C "$stage" -- "$@"
     for dest in "$@"; do
         [[ -e $stage/$dest ]] || die "$archive lacks $dest"
         mkdir -p "$(dirname "$dest")"
@@ -75,16 +76,13 @@ else
 fi
 gcc=rk3588-sdk/prebuilts/gcc-arm-10.3-2021.07-x86_64-aarch64-none-linux-gnu
 unpack "$arm" "$gcc"
-[[ -x $gcc/bin/aarch64-none-linux-gnu-g++ ]] || die "incomplete GCC at $gcc"
+[[ -x $gcc/bin/aarch64-none-linux-gnu-gcc && -x $gcc/bin/aarch64-none-linux-gnu-g++ ]] || die "incomplete GCC at $gcc"
 
 if [[ $sdk == eswin-sdk-202606-ubuntu ]]; then
-    ./scripts/prepare_projects.sh
-    unpack rk3588-ubuntu22.04.tar.zst rk3588-sdk/{sysroot,algorithm-thirdparty}
-    riscv=proj/media-agent/third_party/algorithm/3rdparty/riscv/ubuntu24.04
-    unpack riscv-ubuntu24.04.tar.zst "$riscv"
-    [[ -x rk3588-sdk/sysroot/usr/bin/protoc && -f rk3588-sdk/sysroot/usr/lib/aarch64-linux-gnu/libprotobuf.so &&
-       -f rk3588-sdk/algorithm-thirdparty/arm/ubuntu22.04/rk3588/rknpu2/Linux/aarch64/librknnrt.so &&
-       -f $riscv/yaml-cpp/lib/libyaml-cpp.so ]] || die "incomplete target libraries, check README.md"
+    unpack rk3588-ubuntu22.04.tar.zst rk3588-sdk/sysroot
+    sysroot=rk3588-sdk/sysroot
+    [[ -x $sysroot/usr/bin/protoc && -f $sysroot/usr/lib/aarch64-linux-gnu/libprotobuf.so &&
+       -f $sysroot/usr/include/stdio.h ]] || die "incomplete RK3588 sysroot, see packages/README.md"
 fi
 out=$sdk/$board/output
 case "$mode" in
